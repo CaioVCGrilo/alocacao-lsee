@@ -2313,6 +2313,9 @@ class LSEEController:
                             "responsibles": cached_meta["responsibles"],
                         }
                     )
+                    if self._response is not None:
+                        self._response.headers["Cache-Control"] = "public, max-age=0, s-maxage=60, stale-while-revalidate=120"
+                        self._response.headers["Vary"] = "Cookie"
                     return self._response  # type: ignore[return-value]
 
                 with db_session() as conn:
@@ -2933,7 +2936,7 @@ class LSEEController:
                 blob = bytes(row["photo_blob"])
                 ctype = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
                 resp = Response(blob, status=int(HTTPStatus.OK), mimetype=ctype)
-                resp.headers["Cache-Control"] = "no-store"
+                resp.headers["Cache-Control"] = "private, max-age=60"
                 secure = request.is_secure or is_secure_cookie_env()
                 self._apply_security_headers(resp, secure)
                 self._response = resp
