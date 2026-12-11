@@ -86,14 +86,16 @@ def apply_config_to_env(cfg: Dict[str, str]) -> None:
 def is_autostart_enabled() -> bool:
     if sys.platform != "win32":
         return False
-    try:
-        import winreg
+    import winreg
 
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_PATH, 0, winreg.KEY_READ) as key:
-            winreg.QueryValueEx(key, APP_NAME)
-            return True
-    except Exception:
-        return False
+    for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root_key, REG_RUN_PATH, 0, winreg.KEY_READ) as key:
+                winreg.QueryValueEx(key, APP_NAME)
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def set_autostart(enabled: bool) -> None:
@@ -174,8 +176,16 @@ class ControlIDApp:
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._poll_queues()
 
-        if autostart_mode:
+        has_creds = bool(
+            cfg.get("DB_HOST")
+            and cfg.get("DB_NAME")
+            and cfg.get("DB_USER")
+            and cfg.get("CONTROLID_URL")
+        )
+        if has_creds:
+            apply_config_to_env(cfg)
             self.root.after(400, self.start_sync)
+        if autostart_mode:
             self.root.after(900, self.root.iconify)
 
     def _setup_styles(self) -> None:
