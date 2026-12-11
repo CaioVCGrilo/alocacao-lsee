@@ -184,6 +184,29 @@ class ControlIDClient:
         users = res.get("users") or []
         return users[0] if users else None
 
+    def load_all_users(self) -> List[Dict[str, Any]]:
+        all_users: List[Dict[str, Any]] = []
+        offset = 0
+        limit = 200
+        while True:
+            res = self.post_json(
+                "/load_objects.fcgi",
+                {
+                    "object": "users",
+                    "order": ["id"],
+                    "limit": limit,
+                    "offset": offset,
+                },
+            )
+            batch = list(res.get("users") or [])
+            if not batch:
+                break
+            all_users.extend(batch)
+            if len(batch) < limit:
+                break
+            offset += len(batch)
+        return all_users
+
     def load_change_logs(self, after_id: int) -> List[Dict[str, Any]]:
         res = self.post_json(
             "/load_objects.fcgi",
@@ -362,6 +385,93 @@ def _pull_changes_from_device(
         (max_id,),
     )
     conn.commit()
+
+
+def import_all_users_from_device(
+    conn: Any,
+    client: ControlIDClient,
+) -> Dict[str, int]:
+    """Importa todos os usuários e fotos do Control iD para o MySQL (carga inicial)."""
+    users = client.load_all_users()
+    inserted = 0
+    updated = 0
+    photos = 0
+    now = _now_iso()
+
+    for idx, dev_user in enumerate(users, start=1):
+        cid = int(dev_user["id"])
+        nome = (dev_user.get("name") or f"Usuário {cid}").strip()
+        reg = (dev_user.get("registration") or "").strip()
+        photo = client.get_user_image(cid)
+        if photo:
+            photos += 1
+
+        existing = conn.execute(
+            "SELECT id FROM controlid_users WHERE controlid_id = ?",
+            (cid,),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                """
+                UPDATE controlid_users
+                SET nome = ?, registration = ?, ativo = 1,
+                    photo_blob = COALESCE(?, photo_blob),
+                    photo_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE photo_updated_at END,
+                    sync_status = 'SYNCED', sync_action = 'UPSERT', sync_error = '',
+                    last_synced_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (nome, reg, photo, photo, now, now, now, existing["id"]),
+            )
+            updated += 1
+        else:
+            conn.execute(
+                """
+                INSERT INTO controlid_users(
+                    controlid_id, nome, registration, ativo, photo_blob, photo_updated_at,
+                    sync_status, sync_action, sync_error, last_synced_at, updated_at
+                ) VALUES (?, ?, ?, 1, ?, ?, 'SYNCED', 'UPSERT', '', ?, ?)
+                """,
+                (cid, nome, reg, photo, now if photo else "", now, now),
+            )
+            inserted += 1
+
+        if idx % 20 == 0:
+            conn.commit()
+            log.info("Importando usuários do Control iD: %d/%d...", idx, len(users))
+
+    # Avança last_change_log_id para o último log atual para evitar reprocessamento antigo
+    state_row = conn.execute(
+        "SELECT last_change_log_id FROM controlid_sync_state WHERE id = 1"
+    ).fetchone()
+    max_id = int(state_row["last_change_log_id"]) if state_row else 0
+    while True:
+        changes = client.load_change_logs(max_id)
+        if not changes:
+            break
+        batch_max = max(int(ch.get("id") or 0) for ch in changes)
+        if batch_max <= max_id:
+            break
+        max_id = batch_max
+
+    conn.execute(
+        "UPDATE controlid_sync_state SET last_change_log_id = ? WHERE id = 1",
+        (max_id,),
+    )
+    conn.commit()
+    log.info(
+        "Importação inicial concluída: total=%d, novos=%d, atualizados=%d, fotos=%d",
+        len(users),
+        inserted,
+        updated,
+        photos,
+    )
+    return {
+        "total": len(users),
+        "inserted": inserted,
+        "updated": updated,
+        "photos": photos,
+    }
 
 
 def _update_heartbeat(conn: Any, device_ip: str, last_error: str = "") -> None:

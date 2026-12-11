@@ -194,7 +194,10 @@ class ControlIDApp:
         self.btn_start.pack(side=tk.LEFT, padx=(0, 8))
 
         self.btn_stop = ttk.Button(btn_box, text="■ Parar", command=self.stop_sync, state=tk.DISABLED)
-        self.btn_stop.pack(side=tk.LEFT)
+        self.btn_stop.pack(side=tk.LEFT, padx=(0, 8))
+
+        self.btn_import = ttk.Button(btn_box, text="⬇ Importar Tudo do Control iD", command=self.import_all_from_device)
+        self.btn_import.pack(side=tk.LEFT)
 
         ttk.Label(btn_box, textvariable=self.status_var, font=("Segoe UI", 9, "bold")).pack(side=tk.RIGHT)
 
@@ -276,6 +279,56 @@ class ControlIDApp:
                 self.root.after(0, lambda: messagebox.showerror("Erro Control iD", str(exc)))
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def import_all_from_device(self) -> None:
+        cfg = self.save_config(silent=True)
+        if not cfg["DB_HOST"] or not cfg["DB_NAME"] or not cfg["DB_USER"] or not cfg["CONTROLID_URL"]:
+            messagebox.showwarning("Atenção", "Preencha os dados do MySQL e o IP do Control iD antes de importar.")
+            return
+        if not messagebox.askyesno(
+            "Importar Tudo do Control iD",
+            "Deseja importar todos os usuários e fotos já cadastrados no Control iD para o MySQL?",
+        ):
+            return
+
+        self.btn_import.config(state=tk.DISABLED)
+        self.status_var.set("Importando usuários...")
+
+        def _run() -> None:
+            conn = None
+            try:
+                conn = get_connection()
+                ensure_schema_initialized(conn)
+                client = controlid_sync.ControlIDClient(
+                    cfg["CONTROLID_URL"],
+                    cfg["CONTROLID_LOGIN"],
+                    cfg["CONTROLID_PASSWORD"],
+                )
+                counts = controlid_sync.import_all_users_from_device(conn, client)
+                msg = (
+                    f"Importação concluída!\n\n"
+                    f"Total no equipamento: {counts['total']}\n"
+                    f"Novos no MySQL: {counts['inserted']}\n"
+                    f"Atualizados: {counts['updated']}\n"
+                    f"Fotos importadas: {counts['photos']}"
+                )
+                self.root.after(0, lambda: messagebox.showinfo("Importação Control iD", msg))
+            except Exception as exc:
+                self.root.after(0, lambda: messagebox.showerror("Erro na Importação", str(exc)))
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                self.root.after(0, self._on_import_finished)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_import_finished(self) -> None:
+        self.btn_import.config(state=tk.NORMAL)
+        if not (self.worker_thread and self.worker_thread.is_alive()):
+            self.status_var.set("Parado")
 
     def start_sync(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
