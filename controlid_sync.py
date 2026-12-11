@@ -298,7 +298,7 @@ def _pull_changes_from_device(
             max_id = ch_id
 
         obj_name = str(ch.get("object") or "").lower()
-        ch_type = str(ch.get("type") or "").lower()
+        ch_op = str(ch.get("operation") or ch.get("type") or "").lower()
         obj_id = ch.get("object_id")
         if obj_id is None or obj_name not in ("users", "face_templates", "templates"):
             continue
@@ -308,28 +308,20 @@ def _pull_changes_from_device(
         if time.monotonic() < exp:
             continue
 
-        if obj_name == "users" and ch_type == "deleted":
+        is_delete_op = obj_name == "users" and ch_op in ("deleted", "delete", "removed", "remove", "3")
+        dev_user = None if is_delete_op else client.load_user(cid)
+
+        if is_delete_op or (obj_name == "users" and dev_user is None):
             existing = conn.execute(
                 "SELECT id, nome FROM controlid_users WHERE controlid_id = ?",
                 (cid,),
             ).fetchone()
             if existing:
-                conn.execute(
-                    """
-                    UPDATE controlid_users
-                    SET ativo = 0, controlid_id = NULL, sync_status = 'SYNCED',
-                        sync_action = 'DELETE', sync_error = '', last_synced_at = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (_now_iso(), _now_iso(), existing["id"]),
-                )
-                log.info("Usuário excluído no Control iD refletido no MySQL: %s (cid=%s)", existing["nome"], cid)
+                conn.execute("DELETE FROM controlid_users WHERE id = ?", (existing["id"],))
+                log.info("Usuário excluído no Control iD removido do MySQL: %s (cid=%s)", existing["nome"], cid)
             continue
 
-        if obj_name == "users":
-            dev_user = client.load_user(cid)
-            if not dev_user:
-                continue
+        if obj_name == "users" and dev_user is not None:
             nome = (dev_user.get("name") or f"Usuário {cid}").strip()
             reg = (dev_user.get("registration") or "").strip()
             photo = client.get_user_image(cid)
