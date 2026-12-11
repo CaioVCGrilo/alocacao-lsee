@@ -155,8 +155,9 @@ class InstallerUI:
         if logo_path.exists():
             try:
                 img = tk.PhotoImage(file=str(logo_path))
-                if img.height() > 40:
-                    img = img.subsample(max(1, img.height() // 38), max(1, img.height() // 38))
+                if img.height() > 44:
+                    factor = max(2, (img.height() + 43) // 44)
+                    img = img.subsample(factor, factor)
                 self.logo = img
                 self.root.iconphoto(True, img)
             except Exception:
@@ -164,11 +165,10 @@ class InstallerUI:
         else:
             self.logo = None
 
-        header = tk.Frame(root, bg="#0F2744", height=64)
+        header = tk.Frame(root, bg="#0F2744")
         header.pack(fill=tk.X)
-        header.pack_propagate(False)
         h_inner = tk.Frame(header, bg="#0F2744")
-        h_inner.pack(fill=tk.BOTH, expand=True, padx=16, pady=10)
+        h_inner.pack(fill=tk.X, padx=16, pady=12)
         if self.logo is not None:
             lbox = tk.Frame(h_inner, bg="#FFFFFF", padx=6, pady=3)
             lbox.pack(side=tk.LEFT, padx=(0, 12))

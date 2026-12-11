@@ -145,7 +145,7 @@ class ControlIDApp:
             try:
                 img = tk.PhotoImage(file=str(logo_path))
                 if img.height() > 44:
-                    factor = max(1, img.height() // 40)
+                    factor = max(2, (img.height() + 43) // 44)
                     img = img.subsample(factor, factor)
                 self.logo_img = img
                 self.root.iconphoto(True, img)
@@ -255,12 +255,11 @@ class ControlIDApp:
 
     def _build_ui(self) -> None:
         # --- Header ---
-        header = tk.Frame(self.root, bg=BG_HEADER, height=68)
+        header = tk.Frame(self.root, bg=BG_HEADER)
         header.pack(fill=tk.X)
-        header.pack_propagate(False)
 
         header_inner = tk.Frame(header, bg=BG_HEADER)
-        header_inner.pack(fill=tk.BOTH, expand=True, padx=18, pady=10)
+        header_inner.pack(fill=tk.X, padx=18, pady=12)
 
         if self.logo_img is not None:
             logo_box = tk.Frame(header_inner, bg="#FFFFFF", padx=6, pady=3)
