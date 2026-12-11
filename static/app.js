@@ -4795,6 +4795,30 @@ async function renderNetwork() {
       showToast(err.message, true);
     }
   });
+  document.getElementById("btn-new-net").addEventListener("click", () => openNetworkModal(null));
+  el.querySelectorAll(".js-edit-net").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const n = data.items.find((x) => x.id === Number(btn.dataset.id));
+      if (n) openNetworkModal(n);
+    });
+  });
+  el.querySelectorAll(".js-del-net").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const n = data.items.find((x) => x.id === Number(btn.dataset.id));
+      openDeleteConfirmModal({
+        title: "Excluir Registro de Rede",
+        message: "Deseja realmente excluir este equipamento da tabela de rede?",
+        detailsHtml: n
+          ? `<strong>Equipamento:</strong> ${esc(n.equipamento)} · <strong>IP:</strong> <span class="mono">${esc(n.ip || "—")}</span>`
+          : "",
+        onConfirm: async () => {
+          await apiFetch(`/api/admin/network/${btn.dataset.id}`, { method: "DELETE" });
+          showToast("Registro removido.");
+          renderNetwork();
+        },
+      });
+    });
+  });
 }
 
 function resizePhotoToJpegDataUrl(file, maxDim = 640, quality = 0.85) {
@@ -5109,34 +5133,6 @@ function openControlIdUserModal(user) {
     } catch (err) {
       showToast(err.message, true);
     }
-  });
-}
-      showToast(err.message, true);
-    }
-  });
-  document.getElementById("btn-new-net").addEventListener("click", () => openNetworkModal(null));
-  el.querySelectorAll(".js-edit-net").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const n = data.items.find((x) => x.id === Number(btn.dataset.id));
-      if (n) openNetworkModal(n);
-    });
-  });
-  el.querySelectorAll(".js-del-net").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const n = data.items.find((x) => x.id === Number(btn.dataset.id));
-      openDeleteConfirmModal({
-        title: "Excluir Registro de Rede",
-        message: "Deseja realmente excluir este equipamento da tabela de rede?",
-        detailsHtml: n
-          ? `<strong>Equipamento:</strong> ${esc(n.equipamento)} · <strong>IP:</strong> <span class="mono">${esc(n.ip || "—")}</span>`
-          : "",
-        onConfirm: async () => {
-          await apiFetch(`/api/admin/network/${btn.dataset.id}`, { method: "DELETE" });
-          showToast("Registro removido.");
-          renderNetwork();
-        },
-      });
-    });
   });
 }
 
