@@ -67,13 +67,18 @@ def install_app(autostart: bool = True) -> Path:
     if getattr(sys, "frozen", False) and Path(sys.executable).resolve() != dest_uninstaller.resolve():
         shutil.copy2(sys.executable, dest_uninstaller)
 
-    # Atalho no Menu Iniciar e Área de Trabalho Pública
+    # Atalho no Menu Iniciar e Área de Trabalho (não-fatal se falhar)
     start_menu = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-    _create_shortcut(start_menu / f"{DISPLAY_NAME}.lnk", dest_exe, install_dir, DISPLAY_NAME)
-
-    public_desktop = Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop"
-    if public_desktop.exists():
-        _create_shortcut(public_desktop / f"{DISPLAY_NAME}.lnk", dest_exe, install_dir, DISPLAY_NAME)
+    for lnk in (
+        start_menu / f"{DISPLAY_NAME}.lnk",
+        Path(os.environ.get("PUBLIC", r"C:\Users\Public")) / "Desktop" / f"{DISPLAY_NAME}.lnk",
+        Path.home() / "Desktop" / f"{DISPLAY_NAME}.lnk",
+    ):
+        try:
+            if lnk.parent.exists() or lnk.parent == start_menu:
+                _create_shortcut(lnk, dest_exe, install_dir, DISPLAY_NAME)
+        except Exception:
+            pass
 
     # Inicialização automática com o Windows por padrão
     with winreg.CreateKey(winreg.HKEY_LOCAL_MACHINE, REG_RUN_PATH) as key:
@@ -142,8 +147,8 @@ class InstallerUI:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.root.title(f"Instalador — {DISPLAY_NAME}")
-        self.root.geometry("500x340")
-        self.root.resizable(False, False)
+        self.root.geometry("540x420")
+        self.root.minsize(500, 380)
         self.root.configure(bg="#F3F6FA")
 
         logo_path = get_resource_path("static/img/etiqueta_logo.png")
@@ -202,26 +207,68 @@ class InstallerUI:
             variable=self.launch_var,
         ).pack(anchor=tk.W, pady=4)
 
+        self.status_lbl = tk.Label(
+            body,
+            text="",
+            bg="#F3F6FA",
+            fg="#1D4ED8",
+            font=("Segoe UI", 9, "bold"),
+            anchor=tk.W,
+        )
+        self.status_lbl.pack(anchor=tk.W, pady=(10, 0))
+
         btn_row = tk.Frame(body, bg="#F3F6FA")
         btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(16, 0))
 
-        ttk.Button(btn_row, text="Cancelar", command=root.destroy).pack(side=tk.RIGHT, padx=(8, 0))
-        ttk.Button(btn_row, text="Instalar", command=self._on_install).pack(side=tk.RIGHT)
+        self.btn_cancel = ttk.Button(btn_row, text="Cancelar", command=root.destroy)
+        self.btn_cancel.pack(side=tk.RIGHT, padx=(8, 0))
+        self.btn_install = tk.Button(
+            btn_row,
+            text="Instalar Agora",
+            command=self._on_install,
+            bg="#1D4ED8",
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padx=16,
+            pady=6,
+            relief=tk.FLAT,
+            cursor="hand2",
+        )
+        self.btn_install.pack(side=tk.RIGHT)
         if get_install_dir().exists():
             ttk.Button(btn_row, text="Desinstalar", command=self._on_uninstall).pack(side=tk.LEFT)
 
     def _on_install(self) -> None:
-        try:
-            dest_exe = install_app(autostart=self.autostart_var.get())
-            messagebox.showinfo(
-                "Instalação Concluída",
-                f"{DISPLAY_NAME} instalado com sucesso em:\n{dest_exe.parent}",
-            )
-            if self.launch_var.get():
-                subprocess.Popen([str(dest_exe)], cwd=str(dest_exe.parent))
-            self.root.destroy()
-        except Exception as exc:
-            messagebox.showerror("Erro na Instalação", str(exc))
+        import threading
+
+        self.btn_install.config(state=tk.DISABLED)
+        self.status_lbl.config(text="Instalando em Arquivos de Programas, aguarde...")
+        autostart = self.autostart_var.get()
+        launch = self.launch_var.get()
+
+        def _worker() -> None:
+            try:
+                dest_exe = install_app(autostart=autostart)
+                self.root.after(0, lambda: self._on_install_ok(dest_exe, launch))
+            except Exception as exc:
+                self.root.after(0, lambda: self._on_install_err(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_install_ok(self, dest_exe: Path, launch: bool) -> None:
+        self.status_lbl.config(text="Instalação concluída!")
+        messagebox.showinfo(
+            "Instalação Concluída",
+            f"{DISPLAY_NAME} instalado com sucesso em:\n{dest_exe.parent}",
+        )
+        if launch:
+            subprocess.Popen([str(dest_exe)], cwd=str(dest_exe.parent))
+        self.root.destroy()
+
+    def _on_install_err(self, exc: Exception) -> None:
+        self.btn_install.config(state=tk.NORMAL)
+        self.status_lbl.config(text="")
+        messagebox.showerror("Erro na Instalação", str(exc))
 
     def _on_uninstall(self) -> None:
         if not messagebox.askyesno("Desinstalar", f"Deseja remover o {DISPLAY_NAME}?"):
