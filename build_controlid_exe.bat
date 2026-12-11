@@ -8,7 +8,7 @@ if errorlevel 1 (
 )
 
 echo Gerando executavel LSEE-ControlID-Sync.exe...
-python -m PyInstaller --noconfirm --onefile --windowed --name "LSEE-ControlID-Sync" controlid_gui.py
+python -m PyInstaller --noconfirm --onefile --windowed --name "LSEE-ControlID-Sync" --add-data "static/img/etiqueta_logo.png;static/img" controlid_gui.py
 
 if errorlevel 1 (
     echo Falha ao gerar executavel.
