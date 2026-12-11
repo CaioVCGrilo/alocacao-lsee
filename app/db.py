@@ -330,6 +330,8 @@ SCHEMA_STATEMENTS = [
         id INT AUTO_INCREMENT PRIMARY KEY,
         numero_usp VARCHAR(32) NOT NULL UNIQUE,
         nome VARCHAR(255) NOT NULL,
+        password_hash TEXT,
+        password_updated_at VARCHAR(100) DEFAULT '',
         is_active TINYINT NOT NULL DEFAULT 1,
         created_at VARCHAR(100) NOT NULL,
         created_by VARCHAR(255) DEFAULT ''
@@ -566,6 +568,14 @@ def ensure_schema_columns(conn: MySQLConnectionWrapper) -> None:
         conn.execute(
             "ALTER TABLE admin_dismissal_requests ADD COLUMN request_type VARCHAR(32) NOT NULL DEFAULT 'dismissal'"
         )
+    try:
+        conn.execute("SELECT password_hash FROM admin_users LIMIT 1").fetchone()
+    except Exception:
+        conn.execute("ALTER TABLE admin_users ADD COLUMN password_hash TEXT")
+    try:
+        conn.execute("SELECT password_updated_at FROM admin_users LIMIT 1").fetchone()
+    except Exception:
+        conn.execute("ALTER TABLE admin_users ADD COLUMN password_updated_at VARCHAR(100) DEFAULT ''")
 
 
 def init_schema(conn: Optional[MySQLConnectionWrapper] = None) -> None:
@@ -605,6 +615,8 @@ def ensure_schema_initialized(conn: Optional[MySQLConnectionWrapper] = None) -> 
             ).fetchall()
             existing = {str(r[0]).lower() for r in rows}
             if EXPECTED_TABLES.issubset(existing):
+                ensure_schema_columns(target)
+                target.commit()
                 _SCHEMA_READY = True
                 return
             init_schema(target)

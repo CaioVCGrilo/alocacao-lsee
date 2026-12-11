@@ -6046,7 +6046,7 @@ function openNetworkModal(item) {
 function openEditSelfAdminModal(user, onSaved) {
   openModal("Editar Meu Perfil de Administrador", `
     <p class="muted" style="margin-top:0;font-size:0.84rem;">
-      Apenas o próprio administrador pode editar seu Número USP e nome.
+      Apenas o próprio administrador pode editar seu Número USP, nome e senha pessoal.
     </p>
     <form id="form-edit-self-adm">
       <div class="form-field">
@@ -6057,6 +6057,22 @@ function openEditSelfAdminModal(user, onSaved) {
         <label for="edit-self-nome">Nome / Identificação</label>
         <input id="edit-self-nome" class="input" name="nome" value="${esc(user.nome || "")}" placeholder="Ex.: Cleiton" required />
       </div>
+      <hr style="margin:14px 0;border:none;border-top:1px solid var(--border);" />
+      <p class="muted" style="margin:0 0 8px;font-size:0.82rem;">
+        <strong>Alterar senha pessoal</strong> (deixe em branco para manter a senha atual)
+      </p>
+      <div class="form-field">
+        <label for="edit-self-cur-pw">Senha atual</label>
+        <input id="edit-self-cur-pw" class="input" type="password" name="current_password" autocomplete="current-password" placeholder="Digite sua senha atual" />
+      </div>
+      <div class="form-field" style="margin-top:8px;">
+        <label for="edit-self-new-pw">Nova senha (mín. 6 caracteres)</label>
+        <input id="edit-self-new-pw" class="input" type="password" name="new_password" autocomplete="new-password" minlength="6" placeholder="Nova senha" />
+      </div>
+      <div class="form-field" style="margin-top:8px;">
+        <label for="edit-self-conf-pw">Confirmar nova senha</label>
+        <input id="edit-self-conf-pw" class="input" type="password" name="confirm_password" autocomplete="new-password" minlength="6" placeholder="Repita a nova senha" />
+      </div>
       <div class="form-actions">
         <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancelar</button>
         <button class="btn btn-primary" type="submit">Salvar Perfil</button>
@@ -6065,7 +6081,27 @@ function openEditSelfAdminModal(user, onSaved) {
   `);
   document.getElementById("form-edit-self-adm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const payload = Object.fromEntries(new FormData(e.target).entries());
+    const raw = Object.fromEntries(new FormData(e.target).entries());
+    const payload = {
+      numero_usp: raw.numero_usp,
+      nome: raw.nome,
+    };
+    if (raw.new_password) {
+      if (raw.new_password.length < 6) {
+        showToast("A nova senha deve ter pelo menos 6 caracteres.", true);
+        return;
+      }
+      if (raw.new_password !== raw.confirm_password) {
+        showToast("A confirmação da nova senha não confere.", true);
+        return;
+      }
+      if (!raw.current_password) {
+        showToast("Informe sua senha atual para alterar a senha.", true);
+        return;
+      }
+      payload.current_password = raw.current_password;
+      payload.new_password = raw.new_password;
+    }
     try {
       const res = await apiFetch(`/api/admin/users/${user.id}`, {
         method: "PUT",
@@ -6077,7 +6113,7 @@ function openEditSelfAdminModal(user, onSaved) {
       closeModal();
       updateAuthUI();
       pollCollab(true);
-      showToast("Perfil atualizado!");
+      showToast(payload.new_password ? "Perfil e senha atualizados!" : "Perfil atualizado!");
       if (onSaved) onSaved();
     } catch (err) {
       showToast(err.message, true);
@@ -6294,16 +6330,20 @@ async function renderParamsAndAudit() {
       <div class="card-header"><h2 class="card-title">Administradores Autorizados (Login por Número USP)</h2></div>
       <div class="card-body">
         <p class="muted" style="margin-top:0;font-size:0.84rem;">
-          Todos os administradores usam a mesma senha administrativa, porém o login só é liberado para os <strong>Números USP</strong> cadastrados e ativos abaixo. Apenas o próprio administrador edita seu Número USP e nome. Ao clicar em <strong>Demitir</strong> outro ADM, ele tem 7 dias para aceitar ou recusar (se não responder em 7 dias, é desativado automaticamente); já o pedido próprio de demissão expira sem desligar caso não haja aprovação em 7 dias.
+          Cada administrador possui <strong>sua própria senha individual</strong> (criptografada com scrypt no banco de dados) e o login só é liberado para os <strong>Números USP</strong> cadastrados e ativos abaixo. Apenas o próprio administrador edita seu Número USP, nome e senha pessoal (em <strong>Editar meu perfil</strong>). Ao clicar em <strong>Demitir</strong> outro ADM, ele tem 7 dias para aceitar ou recusar (se não responder em 7 dias, é desativado automaticamente); já o pedido próprio de demissão expira sem desligar caso não haja aprovação em 7 dias.
         </p>
         <form id="form-add-admin-user" class="admin-inline-form">
-          <div class="form-field" style="min-width:160px;">
+          <div class="form-field" style="min-width:150px;">
             <label for="new-adm-nusp">Número USP</label>
             <input id="new-adm-nusp" class="input mono" name="numero_usp" placeholder="Ex.: 1234567" inputmode="numeric" required />
           </div>
-          <div class="form-field" style="flex:1;min-width:210px;">
+          <div class="form-field" style="flex:1;min-width:180px;">
             <label for="new-adm-nome">Nome / Identificação</label>
             <input id="new-adm-nome" class="input" name="nome" placeholder="Ex.: Cleiton" required />
+          </div>
+          <div class="form-field" style="min-width:170px;">
+            <label for="new-adm-pw">Senha inicial (mín. 6)</label>
+            <input id="new-adm-pw" class="input" type="password" name="password" minlength="6" placeholder="Senha do ADM" required />
           </div>
           <button class="btn btn-primary" type="submit">+ Cadastrar ADM</button>
         </form>

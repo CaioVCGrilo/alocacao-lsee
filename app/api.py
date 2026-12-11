@@ -26,10 +26,13 @@ from .auth import (
     authenticate_admin_user,
     create_session_token,
     extract_session_from_headers,
+    hash_password,
     is_secure_cookie_env,
     normalize_nusp,
     parse_session_token,
+    set_admin_user_password,
     verify_admin_login,
+    verify_admin_user_password,
     verify_session_token,
 )
 from .config import DEFAULT_XLSX_PATH, SESSION_COOKIE_NAME, SESSION_TTL_SECONDS, STATIC_DIR
@@ -580,10 +583,13 @@ def _get_admin_users_payload(conn: Any) -> Dict[str, Any]:
 def _create_admin_user_record(conn: Any, body: Dict[str, Any], creator_label: str) -> Dict[str, Any]:
     nusp = normalize_nusp(body.get("numero_usp"))
     nome = " ".join(str(body.get("nome") or "").split())
+    pw = str(body.get("password") or "")
     if len(nusp) < 4 or len(nusp) > 15:
         raise ValueError("Número USP inválido (informe de 4 a 15 dígitos).")
     if len(nome) < 2:
         raise ValueError("Informe o nome do administrador (ex.: Cleiton).")
+    if len(pw) < 6:
+        raise ValueError("Defina uma senha inicial com pelo menos 6 caracteres.")
     existing = conn.execute(
         "SELECT id FROM admin_users WHERE numero_usp = ?",
         (nusp,),
@@ -591,12 +597,13 @@ def _create_admin_user_record(conn: Any, body: Dict[str, Any], creator_label: st
     if existing:
         raise ValueError("Este Número USP já está cadastrado como administrador.")
     now = _now_iso()
+    pw_hash = hash_password(pw)
     cur = conn.execute(
         """
-        INSERT INTO admin_users(numero_usp, nome, is_active, created_at, created_by)
-        VALUES (?, ?, 1, ?, ?)
+        INSERT INTO admin_users(numero_usp, nome, password_hash, password_updated_at, is_active, created_at, created_by)
+        VALUES (?, ?, ?, ?, 1, ?, ?)
         """,
-        (nusp, nome, now, creator_label),
+        (nusp, nome, pw_hash, now, now, creator_label),
     )
     _log_audit(conn, "CREATE_ADMIN_USER", f"NUSP {nusp}", nome)
     return {
@@ -619,7 +626,7 @@ def _update_admin_user_record(
     current_uid: int = 0,
 ) -> Dict[str, Any]:
     row = conn.execute(
-        "SELECT id, numero_usp, nome, is_active, created_at, created_by FROM admin_users WHERE id = ?",
+        "SELECT id, numero_usp, nome, COALESCE(password_hash, '') AS password_hash, is_active, created_at, created_by FROM admin_users WHERE id = ?",
         (user_id,),
     ).fetchone()
     if not row:
@@ -654,6 +661,15 @@ def _update_admin_user_record(
         "UPDATE admin_sessions SET numero_usp = ?, nome = ? WHERE user_id = ? AND (logged_out_at IS NULL OR logged_out_at = '')",
         (new_nusp, nome, user_id),
     )
+
+    new_password = str(body.get("new_password") or "")
+    if new_password:
+        current_password = str(body.get("current_password") or "")
+        if not verify_admin_user_password(conn, row, current_password):
+            raise PermissionError("Senha atual incorreta para alterar a senha.")
+        set_admin_user_password(conn, user_id, new_password)
+        _log_audit(conn, "CHANGE_ADMIN_PASSWORD", f"NUSP {new_nusp}", "Senha individual alterada")
+
     _log_audit(conn, "UPDATE_ADMIN_USER", f"NUSP {new_nusp}", nome)
     return {
         "ok": True,
@@ -833,7 +849,16 @@ def _perform_admin_return_request(
     pw = str(body.get("password") or "")
     nusp = normalize_nusp(body.get("numero_usp"))
     ip_tag = f" [ip:{ip_hash}]" if ip_hash else ""
-    if not verify_admin_login(conn, pw):
+    if len(nusp) < 4 or len(nusp) > 15:
+        raise ValueError("Informe um Número USP válido (4 a 15 dígitos).")
+
+    user_row = conn.execute(
+        "SELECT id, numero_usp, nome, is_active, COALESCE(password_hash, '') AS password_hash FROM admin_users WHERE numero_usp = ?",
+        (nusp,),
+    ).fetchone()
+    if user_row is None:
+        raise PermissionError("Este Número USP não está cadastrado no sistema.")
+    if not verify_admin_user_password(conn, user_row, pw):
         _log_audit(
             conn,
             "ADMIN_LOGIN_FAILED",
@@ -842,15 +867,6 @@ def _perform_admin_return_request(
             actor=nusp or "Não identificado",
         )
         return HTTPStatus.FORBIDDEN, {"error": "Número USP não autorizado ou senha incorreta."}
-    if len(nusp) < 4 or len(nusp) > 15:
-        raise ValueError("Informe um Número USP válido (4 a 15 dígitos).")
-
-    user_row = conn.execute(
-        "SELECT id, numero_usp, nome, is_active FROM admin_users WHERE numero_usp = ?",
-        (nusp,),
-    ).fetchone()
-    if user_row is None:
-        raise PermissionError("Este Número USP não está cadastrado no sistema.")
     if int(user_row["is_active"] or 0):
         raise ValueError("Sua conta administrativa já está ativa. Faça o login normalmente.")
 

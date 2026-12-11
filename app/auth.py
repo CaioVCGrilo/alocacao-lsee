@@ -168,23 +168,53 @@ def normalize_nusp(raw: Any) -> str:
     return re.sub(r"\D", "", str(raw or ""))
 
 
+def set_admin_user_password(conn: Any, user_id: int, new_password: str) -> None:
+    """Define ou atualiza o hash scrypt da senha individual de um administrador."""
+    if len(new_password) < 6:
+        raise ValueError("A senha do administrador deve ter pelo menos 6 caracteres.")
+    hashed = hash_password(new_password)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE admin_users SET password_hash = ?, password_updated_at = ? WHERE id = ?",
+        (hashed, now, int(user_id)),
+    )
+
+
+def verify_admin_user_password(conn: Any, user_row: Any, password: str) -> bool:
+    """Valida a senha individual do ADM; se ainda não tiver senha própria, valida a global e migra."""
+    if not password:
+        return False
+    stored_hash = str(user_row.get("password_hash") or "").strip() if hasattr(user_row, "get") else str(user_row["password_hash"] or "").strip()
+    if stored_hash:
+        if not verify_password_hash(password, stored_hash):
+            return False
+        if _needs_rehash(stored_hash):
+            set_admin_user_password(conn, int(user_row["id"]), password)
+        return True
+
+    # Migração automática transparente: ADM antigo sem senha individual usa a senha global uma última vez
+    if not verify_admin_login(conn, password):
+        return False
+    set_admin_user_password(conn, int(user_row["id"]), password)
+    return True
+
+
 def authenticate_admin_user(
     conn: Any,
     numero_usp: Any,
     password: str,
     bootstrap_name: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
-    """Valida a senha administrativa única e garante que o Número USP esteja cadastrado."""
+    """Valida o Número USP e a senha individual (ou senha global no bootstrap inicial)."""
     nusp = normalize_nusp(numero_usp)
-    if not verify_admin_login(conn, password):
-        return None, "Número USP não autorizado ou senha incorreta.", "BAD_PASSWORD"
-
     if len(nusp) < 4 or len(nusp) > 15:
         return None, "Informe um Número USP válido (4 a 15 dígitos).", "INVALID_NUSP"
 
     row_cnt = conn.execute("SELECT COUNT(*) AS cnt FROM admin_users").fetchone()
     total_admins = int(row_cnt["cnt"] or 0) if row_cnt is not None else 0
     if total_admins == 0:
+        if not verify_admin_login(conn, password):
+            return None, "Número USP não autorizado ou senha incorreta.", "BAD_PASSWORD"
         clean_name = " ".join(str(bootstrap_name or "").split())
         if len(clean_name) < 2:
             return (
@@ -193,12 +223,13 @@ def authenticate_admin_user(
                 "BOOTSTRAP_NAME_REQUIRED",
             )
         now = datetime.now(timezone.utc).isoformat()
+        pw_hash = hash_password(password)
         conn.execute(
             """
-            INSERT INTO admin_users(numero_usp, nome, is_active, created_at, created_by)
-            VALUES (?, ?, 1, ?, 'bootstrap')
+            INSERT INTO admin_users(numero_usp, nome, password_hash, password_updated_at, is_active, created_at, created_by)
+            VALUES (?, ?, ?, ?, 1, ?, 'bootstrap')
             """,
-            (nusp, clean_name, now),
+            (nusp, clean_name, pw_hash, now, now),
         )
         created = conn.execute(
             "SELECT id, numero_usp, nome, is_active FROM admin_users WHERE numero_usp = ?",
@@ -207,18 +238,25 @@ def authenticate_admin_user(
         return dict(created), "", "BOOTSTRAP_OK"
 
     user_row = conn.execute(
-        "SELECT id, numero_usp, nome, is_active FROM admin_users WHERE numero_usp = ?",
+        "SELECT id, numero_usp, nome, is_active, COALESCE(password_hash, '') AS password_hash FROM admin_users WHERE numero_usp = ?",
         (nusp,),
     ).fetchone()
     if user_row is None:
         return None, "Acesso negado: este Número USP não está cadastrado como administrador.", "UNREGISTERED_NUSP"
+    if not verify_admin_user_password(conn, user_row, password):
+        return None, "Número USP não autorizado ou senha incorreta.", "BAD_PASSWORD"
     if not int(user_row["is_active"] or 0):
         return (
             None,
             "Sua conta administrativa está desativada. Informe o motivo para solicitar seu retorno.",
             "INACTIVE_NUSP",
         )
-    return dict(user_row), "", "OK"
+    return {
+        "id": user_row["id"],
+        "numero_usp": user_row["numero_usp"],
+        "nome": user_row["nome"],
+        "is_active": user_row["is_active"],
+    }, "", "OK"
 
 
 def create_session_token(
