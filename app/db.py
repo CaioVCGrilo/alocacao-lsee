@@ -332,6 +332,7 @@ SCHEMA_STATEMENTS = [
         nome VARCHAR(255) NOT NULL,
         password_hash TEXT,
         password_updated_at VARCHAR(100) DEFAULT '',
+        permissions_json TEXT,
         is_active TINYINT NOT NULL DEFAULT 1,
         created_at VARCHAR(100) NOT NULL,
         created_by VARCHAR(255) DEFAULT ''
@@ -576,6 +577,10 @@ def ensure_schema_columns(conn: MySQLConnectionWrapper) -> None:
         conn.execute("SELECT password_updated_at FROM admin_users LIMIT 1").fetchone()
     except Exception:
         conn.execute("ALTER TABLE admin_users ADD COLUMN password_updated_at VARCHAR(100) DEFAULT ''")
+    try:
+        conn.execute("SELECT permissions_json FROM admin_users LIMIT 1").fetchone()
+    except Exception:
+        conn.execute("ALTER TABLE admin_users ADD COLUMN permissions_json TEXT")
 
 
 def init_schema(conn: Optional[MySQLConnectionWrapper] = None) -> None:

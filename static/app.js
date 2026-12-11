@@ -1077,15 +1077,24 @@ function renderPublicResponsibles() {
   el.innerHTML = `<span class="muted">${prefix}</span> <strong>${esc(names.join(", "))}</strong>`;
 }
 
+function hasTabPermission(tabKey) {
+  if (!state.isAdmin) return false;
+  const perms = state.currentUser?.permissions;
+  if (perms === null || perms === undefined) return true;
+  return Array.isArray(perms) && perms.includes(tabKey);
+}
+
 function updateAuthUI() {
   const badge = document.getElementById("mode-badge");
   const btnLogin = document.getElementById("btn-admin-login");
   const btnLogout = document.getElementById("btn-admin-logout");
   const btnHelp = document.getElementById("btn-admin-help");
   document.querySelectorAll(".admin-tab").forEach((el) => {
-    el.classList.toggle("hidden", !state.isAdmin);
+    const tabKey = el.dataset.tab || "";
+    el.classList.toggle("hidden", !hasTabPermission(tabKey));
   });
 
+  const adminTabs = ["criterios", "pessoas", "alocacoes", "monitores", "patrimonios", "etiquetas", "rede", "controlid", "solicitacoes", "parametros"];
   if (state.isAdmin) {
     const label = state.currentUser?.nome ? `Admin · ${state.currentUser.nome}` : "Modo Administrador";
     badge.textContent = label;
@@ -1094,6 +1103,9 @@ function updateAuthUI() {
     btnLogin.classList.add("hidden");
     btnLogout.classList.remove("hidden");
     btnHelp.classList.remove("hidden");
+    if (adminTabs.includes(state.activeTab) && !hasTabPermission(state.activeTab)) {
+      switchTab("dashboard");
+    }
     renderCollabUI();
   } else {
     badge.textContent = "Visão Pública";
@@ -1107,7 +1119,6 @@ function updateAuthUI() {
     if (!["", "Livre", "Em uso"].includes(state.compFilters.status)) {
       state.compFilters.status = "";
     }
-    const adminTabs = ["criterios", "pessoas", "alocacoes", "monitores", "patrimonios", "etiquetas", "rede", "solicitacoes", "parametros"];
     if (adminTabs.includes(state.activeTab)) {
       switchTab("dashboard");
     }
@@ -6043,6 +6054,62 @@ function openNetworkModal(item) {
   });
 }
 
+function openEditAdminPermissionsModal(user, permissionTabs, onSaved) {
+  const currentPerms = user.permissions;
+  const allChecked = currentPerms === null || currentPerms === undefined;
+  openModal(`Permissões por Aba — ${user.nome}`, `
+    <p class="muted" style="margin-top:0;font-size:0.84rem;">
+      Escolha quais abas administrativas <strong>${esc(user.nome)}</strong> (${esc(user.numero_usp)}) poderá visualizar e gerenciar.
+    </p>
+    <form id="form-edit-adm-perms">
+      <div style="display:flex;gap:8px;margin-bottom:10px;">
+        <button id="btn-perms-all" class="btn btn-sm btn-secondary" type="button">Marcar todas</button>
+        <button id="btn-perms-none" class="btn btn-sm btn-secondary" type="button">Desmarcar todas</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;">
+        ${(permissionTabs || []).map((pt) => {
+          const checked = allChecked || (Array.isArray(currentPerms) && currentPerms.includes(pt.key));
+          return `
+            <label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid var(--border);border-radius:6px;cursor:pointer;">
+              <input type="checkbox" class="js-perm-modal-chk" value="${esc(pt.key)}" ${checked ? "checked" : ""} />
+              <span style="font-size:0.86rem;">${esc(pt.label)}</span>
+            </label>
+          `;
+        }).join("")}
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancelar</button>
+        <button class="btn btn-primary" type="submit">Salvar Permissões</button>
+      </div>
+    </form>
+  `);
+  document.getElementById("btn-perms-all").addEventListener("click", () => {
+    document.querySelectorAll(".js-perm-modal-chk").forEach((c) => { c.checked = true; });
+  });
+  document.getElementById("btn-perms-none").addEventListener("click", () => {
+    document.querySelectorAll(".js-perm-modal-chk").forEach((c) => { c.checked = false; });
+  });
+  document.getElementById("form-edit-adm-perms").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const selected = [...document.querySelectorAll(".js-perm-modal-chk:checked")].map((c) => c.value);
+    try {
+      await apiFetch(`/api/admin/users/${user.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ permissions: selected }),
+      });
+      if (state.currentUser && Number(state.currentUser.id) === Number(user.id)) {
+        state.currentUser.permissions = selected.length === (permissionTabs || []).length ? null : selected;
+        updateAuthUI();
+      }
+      closeModal();
+      showToast("Permissões atualizadas!");
+      if (onSaved) onSaved();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
 function openEditSelfAdminModal(user, onSaved) {
   openModal("Editar Meu Perfil de Administrador", `
     <p class="muted" style="margin-top:0;font-size:0.84rem;">
@@ -6332,28 +6399,48 @@ async function renderParamsAndAudit() {
         <p class="muted" style="margin-top:0;font-size:0.84rem;">
           Cada administrador possui <strong>sua própria senha individual</strong> (criptografada com scrypt no banco de dados) e o login só é liberado para os <strong>Números USP</strong> cadastrados e ativos abaixo. Apenas o próprio administrador edita seu Número USP, nome e senha pessoal (em <strong>Editar meu perfil</strong>). Ao clicar em <strong>Demitir</strong> outro ADM, ele tem 7 dias para aceitar ou recusar (se não responder em 7 dias, é desativado automaticamente); já o pedido próprio de demissão expira sem desligar caso não haja aprovação em 7 dias.
         </p>
-        <form id="form-add-admin-user" class="admin-inline-form">
-          <div class="form-field" style="min-width:150px;">
-            <label for="new-adm-nusp">Número USP</label>
-            <input id="new-adm-nusp" class="input mono" name="numero_usp" placeholder="Ex.: 1234567" inputmode="numeric" required />
+        <form id="form-add-admin-user">
+          <div class="admin-inline-form">
+            <div class="form-field" style="min-width:150px;">
+              <label for="new-adm-nusp">Número USP</label>
+              <input id="new-adm-nusp" class="input mono" name="numero_usp" placeholder="Ex.: 1234567" inputmode="numeric" required />
+            </div>
+            <div class="form-field" style="flex:1;min-width:180px;">
+              <label for="new-adm-nome">Nome / Identificação</label>
+              <input id="new-adm-nome" class="input" name="nome" placeholder="Ex.: Cleiton" required />
+            </div>
+            <div class="form-field" style="min-width:170px;">
+              <label for="new-adm-pw">Senha inicial (mín. 6)</label>
+              <input id="new-adm-pw" class="input" type="password" name="password" minlength="6" placeholder="Senha do ADM" required />
+            </div>
+            <button class="btn btn-primary" type="submit">+ Cadastrar ADM</button>
           </div>
-          <div class="form-field" style="flex:1;min-width:180px;">
-            <label for="new-adm-nome">Nome / Identificação</label>
-            <input id="new-adm-nome" class="input" name="nome" placeholder="Ex.: Cleiton" required />
+          <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+              <span style="font-size:0.84rem;font-weight:600;">Permissões por aba para o novo ADM:</span>
+              <span class="row-actions">
+                <button id="btn-new-adm-perms-all" class="btn btn-sm btn-secondary" type="button">Todas</button>
+                <button id="btn-new-adm-perms-none" class="btn btn-sm btn-secondary" type="button">Nenhuma</button>
+              </span>
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(195px,1fr));gap:6px;">
+              ${(uData.permission_tabs || []).map((pt) => `
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.83rem;cursor:pointer;">
+                  <input type="checkbox" class="js-new-adm-perm" value="${esc(pt.key)}" checked />
+                  <span>${esc(pt.label)}</span>
+                </label>
+              `).join("")}
+            </div>
           </div>
-          <div class="form-field" style="min-width:170px;">
-            <label for="new-adm-pw">Senha inicial (mín. 6)</label>
-            <input id="new-adm-pw" class="input" type="password" name="password" minlength="6" placeholder="Senha do ADM" required />
-          </div>
-          <button class="btn btn-primary" type="submit">+ Cadastrar ADM</button>
         </form>
-        <div class="table-wrap">
+        <div class="table-wrap" style="margin-top:12px;">
           <table>
             <thead>
               <tr>
                 <th>Número USP</th>
                 <th>Nome</th>
                 <th>Status</th>
+                <th>Permissões</th>
                 <th>Cadastrado por</th>
                 <th>Ações</th>
               </tr>
@@ -6361,12 +6448,18 @@ async function renderParamsAndAudit() {
             <tbody>
               ${admins.map((u) => {
                 const isSelf = state.currentUser && Number(state.currentUser.id) === Number(u.id);
+                const permMap = new Map((uData.permission_tabs || []).map((pt) => [pt.key, pt.label]));
+                const permsHtml = u.permissions === null || u.permissions === undefined
+                  ? `<span class="badge badge-livre">Acesso total</span>`
+                  : (u.permissions.length
+                      ? u.permissions.map((k) => `<span class="badge badge-muted" style="margin:1px;">${esc(permMap.get(k) || k)}</span>`).join(" ")
+                      : `<span class="badge badge-danger">Nenhuma aba</span>`);
                 let actionHtml = '<span class="muted">Inativo</span>';
                 if (isSelf) {
                   const resignPart = u.pending_resignation
                     ? `<span class="badge badge-warn">Pedido enviado (até ${esc(fmtDateLocalBr(u.pending_resignation.expires_at))})</span>`
                     : `<button class="btn btn-sm btn-secondary js-self-resign" type="button" ${activeAdminCount <= 1 ? 'disabled title="Cadastre outro administrador ativo antes de pedir demissão"' : ""}>Pedir demissão</button>`;
-                  actionHtml = `<button class="btn btn-sm btn-primary js-edit-self-adm" data-id="${u.id}" type="button">Editar meu perfil</button> ${resignPart}`;
+                  actionHtml = `<button class="btn btn-sm btn-primary js-edit-self-adm" data-id="${u.id}" type="button">Editar meu perfil</button> <button class="btn btn-sm btn-secondary js-edit-perms-adm" data-id="${u.id}" type="button">Permissões</button> ${resignPart}`;
                 } else if (u.pending_dismissal) {
                   actionHtml = `<span class="badge badge-warn">Demissão pendente (até ${esc(fmtDateLocalBr(u.pending_dismissal.expires_at))})</span>`;
                 } else if (u.pending_resignation) {
@@ -6374,13 +6467,14 @@ async function renderParamsAndAudit() {
                 } else if (u.pending_reactivation) {
                   actionHtml = `<span class="badge badge-warn">Pediu retorno</span> <button class="btn btn-sm btn-primary js-respond-dismissal-row" data-id="${u.pending_reactivation.id}" type="button">Analisar</button>`;
                 } else if (u.is_active) {
-                  actionHtml = `<button class="btn btn-sm btn-danger js-dismiss-adm" data-id="${u.id}" type="button">Demitir</button>`;
+                  actionHtml = `<button class="btn btn-sm btn-secondary js-edit-perms-adm" data-id="${u.id}" type="button">Permissões</button> <button class="btn btn-sm btn-danger js-dismiss-adm" data-id="${u.id}" type="button">Demitir</button>`;
                 }
                 return `
                   <tr>
                     <td class="mono">${esc(u.numero_usp)}</td>
                     <td><strong>${esc(u.nome)}</strong> ${isSelf ? '<span class="badge badge-public">Você</span>' : ""}</td>
                     <td><span class="badge ${u.is_active ? "badge-livre" : "badge-danger"}">${u.is_active ? "Ativo" : "Inativo"}</span></td>
+                    <td>${permsHtml}</td>
                     <td>${esc(u.created_by || "—")}</td>
                     <td>
                       <span class="row-actions">
@@ -6389,7 +6483,7 @@ async function renderParamsAndAudit() {
                     </td>
                   </tr>
                 `;
-              }).join("") || '<tr><td colspan="5" class="muted">Nenhum administrador cadastrado ainda.</td></tr>'}
+              }).join("") || '<tr><td colspan="6" class="muted">Nenhum administrador cadastrado ainda.</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -6524,9 +6618,17 @@ async function renderParamsAndAudit() {
     </div>
   `;
 
+  document.getElementById("btn-new-adm-perms-all")?.addEventListener("click", () => {
+    el.querySelectorAll(".js-new-adm-perm").forEach((c) => { c.checked = true; });
+  });
+  document.getElementById("btn-new-adm-perms-none")?.addEventListener("click", () => {
+    el.querySelectorAll(".js-new-adm-perm").forEach((c) => { c.checked = false; });
+  });
+
   document.getElementById("form-add-admin-user").addEventListener("submit", async (e) => {
     e.preventDefault();
     const payload = Object.fromEntries(new FormData(e.target).entries());
+    payload.permissions = [...el.querySelectorAll(".js-new-adm-perm:checked")].map((c) => c.value);
     try {
       await apiFetch("/api/admin/users", { method: "POST", body: JSON.stringify(payload) });
       showToast("Administrador cadastrado!");
@@ -6534,6 +6636,13 @@ async function renderParamsAndAudit() {
     } catch (err) {
       showToast(err.message, true);
     }
+  });
+
+  el.querySelectorAll(".js-edit-perms-adm").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const u = admins.find((x) => Number(x.id) === Number(btn.dataset.id));
+      if (u) openEditAdminPermissionsModal(u, uData.permission_tabs || [], () => renderParamsAndAudit());
+    });
   });
 
   el.querySelectorAll(".js-edit-self-adm").forEach((btn) => {

@@ -142,9 +142,113 @@ ALLOWED_ADMIN_TABS = {
     "patrimonios",
     "etiquetas",
     "rede",
+    "controlid",
     "solicitacoes",
     "parametros",
 }
+
+PERMISSION_TABS = [
+    ("computadores", "Computadores (Editar)"),
+    ("mapa", "Mapa do LSEE (Editar)"),
+    ("criterios", "Critérios"),
+    ("pessoas", "Pessoas"),
+    ("alocacoes", "Alocações / Simulador"),
+    ("monitores", "Monitores"),
+    ("patrimonios", "Patrimônios"),
+    ("etiquetas", "Etiquetas"),
+    ("rede", "Rede"),
+    ("controlid", "Controle de Acesso (Control iD)"),
+    ("solicitacoes", "Solicitações"),
+    ("parametros", "Parâmetros & Log / ADMs"),
+]
+PERMISSION_TAB_KEYS = frozenset(k for k, _ in PERMISSION_TABS)
+
+
+def _parse_permissions_json(raw: Any) -> Optional[list[str]]:
+    """None = acesso total; lista = abas permitidas."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        parsed = json.loads(s)
+    except Exception:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in parsed:
+        k = str(item or "").strip()
+        if k in PERMISSION_TAB_KEYS and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+def _serialize_permissions(val: Any) -> Optional[str]:
+    if val is None or val == "*":
+        return None
+    if not isinstance(val, list):
+        raise ValueError("Lista de permissões inválida.")
+    cleaned = [str(x).strip() for x in val if str(x).strip() in PERMISSION_TAB_KEYS]
+    if len(cleaned) == len(PERMISSION_TAB_KEYS):
+        return None
+    return json.dumps(cleaned, ensure_ascii=False)
+
+
+def _required_tab_for_admin_route(method: str, path: str, current_uid: int) -> Optional[str]:
+    """Retorna a aba necessária para acessar uma rota /api/admin/*, ou None se liberada a qualquer ADM."""
+    if path.startswith("/api/admin/collab"):
+        return None
+    if path.startswith("/api/admin/dismissals/"):
+        return None
+    if path.startswith("/api/admin/users/") and path.endswith("/dismiss"):
+        return None
+    if method == "PUT" and path.startswith("/api/admin/users/"):
+        try:
+            target_uid = int(path.split("/")[4])
+            if target_uid == current_uid:
+                return None
+        except Exception:
+            pass
+    if path.startswith("/api/admin/computers"):
+        return "computadores"
+    if path.startswith("/api/admin/map"):
+        return "mapa"
+    if path.startswith("/api/admin/categories") or path.startswith("/api/admin/processors"):
+        return "criterios"
+    if path.startswith("/api/admin/people"):
+        return "pessoas"
+    if (
+        path.startswith("/api/admin/allocations")
+        or path.startswith("/api/admin/simulator")
+        or path.startswith("/api/admin/decisions")
+        or path == "/api/admin/release-tutorial"
+    ):
+        return "alocacoes"
+    if path.startswith("/api/admin/monitors"):
+        return "monitores"
+    if path.startswith("/api/admin/patrimonies"):
+        return "patrimonios"
+    if path.startswith("/api/admin/labels"):
+        return "etiquetas"
+    if path.startswith("/api/admin/network"):
+        return "rede"
+    if path.startswith("/api/admin/controlid"):
+        return "controlid"
+    if path.startswith("/api/admin/requests"):
+        return "solicitacoes"
+    if (
+        path.startswith("/api/admin/params")
+        or path.startswith("/api/admin/audit")
+        or path.startswith("/api/admin/users")
+        or path == "/api/admin/usage-rules"
+        or path == "/api/admin/reimport"
+    ):
+        return "parametros"
+    return "parametros"
 
 
 def _log_audit(
@@ -183,7 +287,7 @@ def _resolve_session_claims(conn: Any, claims: Optional[Dict[str, Any]]) -> Opti
 
     _expire_overdue_dismissals(conn)
     user_row = conn.execute(
-        "SELECT id, numero_usp, nome, is_active FROM admin_users WHERE id = ?",
+        "SELECT id, numero_usp, nome, is_active, permissions_json FROM admin_users WHERE id = ?",
         (uid,),
     ).fetchone()
     if not user_row or not int(user_row["is_active"] or 0):
@@ -201,6 +305,7 @@ def _resolve_session_claims(conn: Any, claims: Optional[Dict[str, Any]]) -> Opti
         "nusp": nusp,
         "nome": nome,
         "sid": sid,
+        "permissions": _parse_permissions_json(user_row["permissions_json"]),
         "actor_label": f"{nome} ({nusp})" if nusp else nome,
     }
 
@@ -530,7 +635,7 @@ def _get_admin_users_payload(conn: Any) -> Dict[str, Any]:
     _expire_overdue_dismissals(conn, force=True)
     rows = conn.execute(
         """
-        SELECT id, numero_usp, nome, is_active, created_at, created_by
+        SELECT id, numero_usp, nome, is_active, permissions_json, created_at, created_by
         FROM admin_users
         ORDER BY is_active DESC, nome ASC, id ASC
         """
@@ -568,6 +673,7 @@ def _get_admin_users_payload(conn: Any) -> Dict[str, Any]:
                 "numero_usp": r["numero_usp"],
                 "nome": r["nome"],
                 "is_active": bool(int(r["is_active"] or 0)),
+                "permissions": _parse_permissions_json(r["permissions_json"]),
                 "created_at": r["created_at"] or "",
                 "created_by": r["created_by"] or "",
                 "pending_dismissal": pending_dismissal_by_target.get(int(r["id"])),
@@ -577,6 +683,7 @@ def _get_admin_users_payload(conn: Any) -> Dict[str, Any]:
             for r in rows
         ],
         "dismissals": dismissals,
+        "permission_tabs": [{"key": k, "label": lbl} for k, lbl in PERMISSION_TABS],
     }
 
 
@@ -598,12 +705,13 @@ def _create_admin_user_record(conn: Any, body: Dict[str, Any], creator_label: st
         raise ValueError("Este Número USP já está cadastrado como administrador.")
     now = _now_iso()
     pw_hash = hash_password(pw)
+    perms_json = _serialize_permissions(body.get("permissions"))
     cur = conn.execute(
         """
-        INSERT INTO admin_users(numero_usp, nome, password_hash, password_updated_at, is_active, created_at, created_by)
-        VALUES (?, ?, ?, ?, 1, ?, ?)
+        INSERT INTO admin_users(numero_usp, nome, password_hash, password_updated_at, permissions_json, is_active, created_at, created_by)
+        VALUES (?, ?, ?, ?, ?, 1, ?, ?)
         """,
-        (nusp, nome, pw_hash, now, now, creator_label),
+        (nusp, nome, pw_hash, now, perms_json, now, creator_label),
     )
     _log_audit(conn, "CREATE_ADMIN_USER", f"NUSP {nusp}", nome)
     return {
@@ -613,6 +721,7 @@ def _create_admin_user_record(conn: Any, body: Dict[str, Any], creator_label: st
             "numero_usp": nusp,
             "nome": nome,
             "is_active": True,
+            "permissions": _parse_permissions_json(perms_json),
             "created_at": now,
             "created_by": creator_label,
         },
@@ -624,9 +733,10 @@ def _update_admin_user_record(
     user_id: int,
     body: Dict[str, Any],
     current_uid: int = 0,
+    can_manage_permissions: bool = False,
 ) -> Dict[str, Any]:
     row = conn.execute(
-        "SELECT id, numero_usp, nome, COALESCE(password_hash, '') AS password_hash, is_active, created_at, created_by FROM admin_users WHERE id = ?",
+        "SELECT id, numero_usp, nome, COALESCE(password_hash, '') AS password_hash, permissions_json, is_active, created_at, created_by FROM admin_users WHERE id = ?",
         (user_id,),
     ).fetchone()
     if not row:
@@ -634,6 +744,29 @@ def _update_admin_user_record(
 
     if "is_active" in body:
         raise PermissionError("Alterações de acesso de administradores devem ser feitas via solicitação de demissão.")
+
+    only_permissions = set(body.keys()) == {"permissions"}
+    if only_permissions:
+        if not can_manage_permissions:
+            raise PermissionError("Sem permissão para gerenciar permissões de administradores.")
+        perms_json = _serialize_permissions(body.get("permissions"))
+        conn.execute(
+            "UPDATE admin_users SET permissions_json = ? WHERE id = ?",
+            (perms_json, user_id),
+        )
+        _log_audit(conn, "UPDATE_ADMIN_PERMISSIONS", f"NUSP {row['numero_usp']}", row["nome"])
+        return {
+            "ok": True,
+            "item": {
+                "id": user_id,
+                "numero_usp": row["numero_usp"],
+                "nome": row["nome"],
+                "is_active": bool(int(row["is_active"] or 0)),
+                "permissions": _parse_permissions_json(perms_json),
+                "created_at": row["created_at"] or "",
+                "created_by": row["created_by"] or "",
+            },
+        }
 
     if current_uid <= 0 or user_id != current_uid:
         raise PermissionError("Apenas o próprio administrador pode editar seu Número USP e nome.")
@@ -2261,7 +2394,7 @@ class LSEEController:
             raise ValueError("Corpo JSON deve ser um objeto.")
         return data
 
-    def _require_admin(self) -> bool:
+    def _require_admin(self, method: str = "", path: str = "") -> bool:
         resolved = self._resolve_request_admin(touch=True)
         if not resolved:
             self._send_json(
@@ -2269,6 +2402,15 @@ class LSEEController:
                 status=HTTPStatus.UNAUTHORIZED,
             )
             return False
+        if path.startswith("/api/admin/"):
+            req_tab = _required_tab_for_admin_route(method, path, int(resolved.get("uid") or 0))
+            perms = resolved.get("permissions")
+            if req_tab is not None and perms is not None and req_tab not in perms:
+                self._send_json(
+                    {"error": f"Sem permissão para acessar o módulo '{req_tab}'."},
+                    status=HTTPStatus.FORBIDDEN,
+                )
+                return False
         return True
 
     def _serve_static(self, rel_path: str) -> Response:
@@ -2352,6 +2494,7 @@ class LSEEController:
                         "numero_usp": resolved["nusp"],
                         "nome": resolved["nome"],
                         "session_id": resolved["sid"],
+                        "permissions": resolved["permissions"],
                     }
                     if resolved
                     else None
@@ -2405,7 +2548,7 @@ class LSEEController:
 
             # Rotas administrativas (exigem sessão válida)
             if path.startswith("/api/admin/"):
-                if not self._require_admin():
+                if not self._require_admin("GET", path):
                     return self._response  # type: ignore[return-value]
                 tok = _CURRENT_ADMIN_ACTOR.set((getattr(self, "_admin_user", None) or {}).get("actor_label") or "")
                 try:
@@ -2457,7 +2600,7 @@ class LSEEController:
                 return self._response  # type: ignore[return-value]
 
             if path.startswith("/api/admin/"):
-                if not self._require_admin():
+                if not self._require_admin("POST", path):
                     return self._response  # type: ignore[return-value]
                 body = self._read_json_body()
                 tok = _CURRENT_ADMIN_ACTOR.set((getattr(self, "_admin_user", None) or {}).get("actor_label") or "")
@@ -2493,7 +2636,7 @@ class LSEEController:
             return self._response  # type: ignore[return-value]
         try:
             if path.startswith("/api/admin/"):
-                if not self._require_admin():
+                if not self._require_admin("PUT", path):
                     return self._response  # type: ignore[return-value]
                 body = self._read_json_body()
                 tok = _CURRENT_ADMIN_ACTOR.set((getattr(self, "_admin_user", None) or {}).get("actor_label") or "")
@@ -2521,7 +2664,7 @@ class LSEEController:
             return self._response  # type: ignore[return-value]
         try:
             if path.startswith("/api/admin/"):
-                if not self._require_admin():
+                if not self._require_admin("DELETE", path):
                     return self._response  # type: ignore[return-value]
                 tok = _CURRENT_ADMIN_ACTOR.set((getattr(self, "_admin_user", None) or {}).get("actor_label") or "")
                 try:
@@ -3866,8 +4009,17 @@ class LSEEController:
 
             if path.startswith("/api/admin/users/"):
                 user_pk = int(path.split("/")[4])
-                current_uid = int((getattr(self, "_admin_user", None) or {}).get("uid") or 0)
-                res = _update_admin_user_record(conn, user_pk, body, current_uid=current_uid)
+                adm = getattr(self, "_admin_user", None) or {}
+                current_uid = int(adm.get("uid") or 0)
+                perms = adm.get("permissions")
+                can_manage = perms is None or ("parametros" in perms)
+                res = _update_admin_user_record(
+                    conn,
+                    user_pk,
+                    body,
+                    current_uid=current_uid,
+                    can_manage_permissions=can_manage,
+                )
                 self._send_json(res)
                 return
 
