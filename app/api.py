@@ -2012,10 +2012,50 @@ def _sync_person_to_controlid(
             )
 
 
-def _get_controlid_payload(conn: Any) -> Dict[str, Any]:
-    """Monta listagem de usuários do Control iD, status do serviço local e pessoas vinculáveis."""
+def _get_controlid_payload(
+    conn: Any,
+    page: int = 1,
+    page_size: int = 50,
+    search: str = "",
+    status: str = "",
+) -> Dict[str, Any]:
+    """Monta listagem paginada de usuários do Control iD, status do serviço local e pessoas vinculáveis."""
+    allowed_sizes = (10, 50, 100, 500)
+    if page_size not in allowed_sizes:
+        page_size = 50
+    page = max(1, int(page or 1))
+
+    where_clauses: list[str] = []
+    params: list[Any] = []
+    q = (search or "").strip()
+    if q:
+        like_q = f"%{q}%"
+        where_clauses.append(
+            "(cu.nome LIKE ? OR COALESCE(cu.registration, '') LIKE ? OR COALESCE(cu.id_pessoa, '') LIKE ?)"
+        )
+        params.extend([like_q, like_q, like_q])
+    st = (status or "").strip().upper()
+    if st == "ACTIVE":
+        where_clauses.append("cu.ativo = 1")
+    elif st == "INACTIVE":
+        where_clauses.append("cu.ativo = 0")
+    elif st == "PENDING":
+        where_clauses.append("cu.sync_status = 'PENDING'")
+    elif st == "ERROR":
+        where_clauses.append("cu.sync_status = 'ERROR'")
+
+    where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
+    total_row = conn.execute(
+        f"SELECT COUNT(*) AS cnt FROM controlid_users cu {where_sql}",
+        params,
+    ).fetchone()
+    total = int(total_row["cnt"]) if total_row else 0
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = min(page, total_pages)
+    offset = (page - 1) * page_size
+
     rows = conn.execute(
-        """
+        f"""
         SELECT
             cu.id,
             cu.id_pessoa,
@@ -2034,8 +2074,11 @@ def _get_controlid_payload(conn: Any) -> Dict[str, Any]:
             COALESCE(p.categoria, '') AS pessoa_categoria
         FROM controlid_users cu
         LEFT JOIN people p ON p.id_pessoa = cu.id_pessoa
+        {where_sql}
         ORDER BY cu.ativo DESC, cu.nome ASC, cu.id ASC
-        """
+        LIMIT ? OFFSET ?
+        """,
+        [*params, page_size, offset],
     ).fetchall()
     items = []
     for r in rows:
@@ -2075,7 +2118,15 @@ def _get_controlid_payload(conn: Any) -> Dict[str, Any]:
             "SELECT id_pessoa, nome, situacao, categoria FROM people ORDER BY nome ASC"
         ).fetchall()
     ]
-    return {"items": items, "sync_state": sync_state, "people": people}
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "total_pages": total_pages,
+        "sync_state": sync_state,
+        "people": people,
+    }
 
 
 class LSEEController:
@@ -2850,7 +2901,25 @@ class LSEEController:
                 return
 
             if path == "/api/admin/controlid/users":
-                self._send_json(_get_controlid_payload(conn))
+                try:
+                    page = int((qs.get("page", ["1"])[0] or "1"))
+                except ValueError:
+                    page = 1
+                try:
+                    page_size = int((qs.get("page_size", ["50"])[0] or "50"))
+                except ValueError:
+                    page_size = 50
+                search = (qs.get("search", [""])[0] or "").strip()
+                status = (qs.get("status", [""])[0] or "").strip()
+                self._send_json(
+                    _get_controlid_payload(
+                        conn,
+                        page=page,
+                        page_size=page_size,
+                        search=search,
+                        status=status,
+                    )
+                )
                 return
 
             if path.startswith("/api/admin/controlid/users/") and path.endswith("/photo"):

@@ -6,6 +6,8 @@ sem consumir requisições da Vercel.
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
@@ -16,7 +18,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -218,6 +222,37 @@ class ControlIDClient:
             },
         )
         return list(res.get("change_logs") or [])
+
+    def export_objects_raw(self, objects: List[Dict[str, Any]], retry_auth: bool = True) -> bytes:
+        session = self._ensure_session()
+        path = f"/export_objects.fcgi?session={urllib.parse.quote(session)}"
+        payload = json.dumps({"objects": objects}).encode("utf-8")
+        try:
+            return self._raw_request(path, data=payload, content_type="application/json")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry_auth:
+                self.session = None
+                return self.export_objects_raw(objects, retry_auth=False)
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} em export_objects.fcgi: {err_body}") from exc
+
+    def load_object_table(self, obj_name: str) -> List[Dict[str, Any]]:
+        all_rows: List[Dict[str, Any]] = []
+        offset = 0
+        limit = 200
+        while True:
+            res = self.post_json(
+                "/load_objects.fcgi",
+                {"object": obj_name, "limit": limit, "offset": offset},
+            )
+            batch = list(res.get(obj_name) or [])
+            if not batch:
+                break
+            all_rows.extend(batch)
+            if len(batch) < limit:
+                break
+            offset += len(batch)
+        return all_rows
 
 
 def _push_pending_to_device(
@@ -474,6 +509,115 @@ def import_all_users_from_device(
     }
 
 
+def export_users_backup(client: ControlIDClient, backup_dir: str | Path, keep_last: int = 30) -> Dict[str, Any]:
+    """Gera backup .zip no formato 'Somente Usuários' (users, templates, cards e fotos)."""
+    target_dir = Path(backup_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    ts_label = datetime.now().strftime("%Y%m%d_%H%M%S")
+    zip_path = target_dir / f"controlid_somente_usuarios_{ts_label}.zip"
+
+    users = client.load_all_users()
+    cards: List[Dict[str, Any]] = []
+    templates: List[Dict[str, Any]] = []
+    try:
+        cards = client.load_object_table("cards")
+    except Exception:
+        pass
+    try:
+        templates = client.load_object_table("templates")
+    except Exception:
+        pass
+
+    native_export: Optional[bytes] = None
+    try:
+        native_export = client.export_objects_raw(
+            [
+                {"object": "users", "columns": ["id", "name", "registration"]},
+                {"object": "cards", "columns": ["id", "user_id", "value"]},
+                {"object": "templates", "columns": ["id", "user_id", "template"]},
+            ]
+        )
+    except Exception:
+        native_export = None
+
+    photos_count = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        if native_export:
+            ext = "zip" if native_export[:2] == b"PK" else "csv"
+            zf.writestr(f"controlid_export_objects.{ext}", native_export)
+
+        csv_buf = io.StringIO()
+        writer = csv.writer(csv_buf, delimiter=";")
+        writer.writerow(["id", "name", "registration"])
+        for u in users:
+            writer.writerow([u.get("id", ""), u.get("name", ""), u.get("registration", "")])
+        zf.writestr("users.csv", csv_buf.getvalue().encode("utf-8-sig"))
+
+        zf.writestr(
+            "backup_data.json",
+            json.dumps(
+                {"exported_at": _now_iso(), "users": users, "cards": cards, "templates": templates},
+                ensure_ascii=False,
+                indent=2,
+            ).encode("utf-8"),
+        )
+
+        for u in users:
+            cid = int(u["id"])
+            img = client.get_user_image(cid)
+            if img:
+                ext = "png" if img.startswith(b"\x89PNG\r\n\x1a\n") else "jpg"
+                zf.writestr(f"user_images/{cid}.{ext}", img)
+                photos_count += 1
+
+    # Retém apenas os últimos backups
+    backups = sorted(target_dir.glob("controlid_somente_usuarios_*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old_file in backups[keep_last:]:
+        try:
+            old_file.unlink()
+        except Exception:
+            pass
+
+    log.info(
+        "Backup 'Somente Usuários' salvo em %s (usuários=%d, fotos=%d, cartões=%d)",
+        zip_path.name,
+        len(users),
+        photos_count,
+        len(cards),
+    )
+    return {
+        "path": str(zip_path),
+        "users": len(users),
+        "photos": photos_count,
+        "cards": len(cards),
+    }
+
+
+def _maybe_run_auto_backup(client: ControlIDClient) -> None:
+    if os.environ.get("BACKUP_ENABLED", "0").strip() != "1":
+        return
+    backup_dir = os.environ.get("BACKUP_DIR", "").strip()
+    if not backup_dir:
+        return
+    try:
+        interval_hours = max(1.0, float(os.environ.get("BACKUP_INTERVAL_HOURS", "24")))
+    except ValueError:
+        interval_hours = 24.0
+
+    target_dir = Path(backup_dir)
+    if target_dir.exists():
+        existing = sorted(
+            target_dir.glob("controlid_somente_usuarios_*.zip"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if existing:
+            age_seconds = time.time() - existing[0].stat().st_mtime
+            if age_seconds < interval_hours * 3600.0:
+                return
+    export_users_backup(client, target_dir)
+
+
 def _update_heartbeat(conn: Any, device_ip: str, last_error: str = "") -> None:
     conn.execute(
         """
@@ -541,6 +685,7 @@ def run_sync_loop(
 
             if now_mono - last_hb >= 10.0:
                 _update_heartbeat(conn, device_host, "")
+                _maybe_run_auto_backup(client)
                 last_hb = now_mono
                 if on_status:
                     on_status("RUNNING", f"Online · {device_host}")

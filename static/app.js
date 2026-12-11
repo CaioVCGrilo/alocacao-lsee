@@ -72,7 +72,7 @@ const state = {
   alocOnlyActive: true,
   patrimonyFilters: { search: "", responsavel: "", origem: "", local: "" },
   redeFilters: { search: "", categoria: "" },
-  controlIdFilters: { search: "", status: "" },
+  controlIdFilters: { search: "", status: "", page: 1, pageSize: 50 },
   tableSorts: {},
   mapFilters: { search: "", room: "", mode: "" },
   mapShowPcs: true,
@@ -4864,28 +4864,28 @@ function renderControlIdSyncBadge(item) {
   return `<span class="badge badge-warn">${label}</span>`;
 }
 
+let _cidSearchTimer = null;
+
 async function renderControlId() {
   const el = document.getElementById("tab-controlid");
-  const data = await apiFetch("/api/admin/controlid/users");
-  state.caches.controlidUsers = data.items || [];
-  state.caches.controlidPeople = data.people || [];
-  const syncState = data.sync_state || {};
-
   const f = state.controlIdFilters;
-  const filtered = (data.items || []).filter((x) => {
-    const q = f.search.toLowerCase();
-    const m1 =
-      !q ||
-      (x.nome || "").toLowerCase().includes(q) ||
-      (x.registration || "").toLowerCase().includes(q) ||
-      (x.id_pessoa || "").toLowerCase().includes(q);
-    let m2 = true;
-    if (f.status === "ACTIVE") m2 = !!x.ativo;
-    else if (f.status === "INACTIVE") m2 = !x.ativo;
-    else if (f.status === "PENDING") m2 = x.sync_status === "PENDING";
-    else if (f.status === "ERROR") m2 = x.sync_status === "ERROR";
-    return m1 && m2;
+  const params = new URLSearchParams({
+    page: String(f.page || 1),
+    page_size: String(f.pageSize || 50),
+    search: f.search || "",
+    status: f.status || "",
   });
+  const data = await apiFetch(`/api/admin/controlid/users?${params.toString()}`);
+  const filtered = data.items || [];
+  state.caches.controlidUsers = filtered;
+  state.caches.controlidPeople = data.people || [];
+  const total = Number(data.total || 0);
+  const page = Number(data.page || 1);
+  const pageSize = Number(data.page_size || 50);
+  const totalPages = Number(data.total_pages || 1);
+  f.page = page;
+  f.pageSize = pageSize;
+  const syncState = data.sync_state || {};
 
   const workerBadge = syncState.worker_online
     ? `<span class="badge badge-ok">Serviço local: Online${syncState.device_ip ? ` (${esc(syncState.device_ip)})` : ""}</span>`
@@ -4895,7 +4895,7 @@ async function renderControlId() {
     <div class="card">
       <div class="card-header">
         <div>
-          <h2 class="card-title">Controle de Acesso — Control iD (${filtered.length})</h2>
+          <h2 class="card-title">Controle de Acesso — Control iD (${total})</h2>
           <p class="muted" style="margin:4px 0 0; font-size:0.85rem;">
             ${workerBadge}
             ${syncState.last_heartbeat ? ` · Último sinal: ${esc(syncState.last_heartbeat.replace("T", " ").slice(0, 19))}` : ""}
@@ -4917,6 +4917,9 @@ async function renderControlId() {
             <option value="PENDING" ${f.status === "PENDING" ? "selected" : ""}>Pendentes</option>
             <option value="ERROR" ${f.status === "ERROR" ? "selected" : ""}>Com Erro</option>
           </select>
+          <select id="cid-page-size" class="select" aria-label="Usuários por página">
+            ${[10, 50, 100, 500].map((sz) => `<option value="${sz}" ${pageSize === sz ? "selected" : ""}>${sz} por página</option>`).join("")}
+          </select>
         </div>
         <div class="table-wrap">
           <table>
@@ -4937,7 +4940,7 @@ async function renderControlId() {
                 <tr>
                   <td>
                     ${u.has_photo
-                      ? `<img src="/api/admin/controlid/users/${u.id}/photo?t=${encodeURIComponent(u.photo_updated_at || u.updated_at || "")}" alt="${esc(u.nome)}" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" />`
+                      ? `<img src="/api/admin/controlid/users/${u.id}/photo?t=${encodeURIComponent(u.photo_updated_at || u.updated_at || "")}" alt="${esc(u.nome)}" loading="lazy" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" />`
                       : `<span class="muted" style="font-size:0.8rem;">Sem foto</span>`
                     }
                   </td>
@@ -4960,17 +4963,46 @@ async function renderControlId() {
             </tbody>
           </table>
         </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:12px;">
+          <span class="muted" style="font-size:0.85rem;">
+            Página ${page} de ${totalPages} · Exibindo ${filtered.length} de ${total} usuário(s)
+          </span>
+          <span class="row-actions">
+            <button id="btn-cid-prev" class="btn btn-secondary btn-sm" type="button" ${page <= 1 ? "disabled" : ""}>← Anterior</button>
+            <button id="btn-cid-next" class="btn btn-secondary btn-sm" type="button" ${page >= totalPages ? "disabled" : ""}>Próxima →</button>
+          </span>
+        </div>
       </div>
     </div>
   `;
 
   document.getElementById("cid-search").addEventListener("input", (e) => {
     state.controlIdFilters.search = e.target.value;
-    renderControlId();
+    state.controlIdFilters.page = 1;
+    clearTimeout(_cidSearchTimer);
+    _cidSearchTimer = setTimeout(() => renderControlId(), 280);
   });
   document.getElementById("cid-status").addEventListener("change", (e) => {
     state.controlIdFilters.status = e.target.value;
+    state.controlIdFilters.page = 1;
     renderControlId();
+  });
+  document.getElementById("cid-page-size").addEventListener("change", (e) => {
+    state.controlIdFilters.pageSize = Number(e.target.value) || 50;
+    state.controlIdFilters.page = 1;
+    renderControlId();
+  });
+  document.getElementById("btn-cid-prev").addEventListener("click", () => {
+    if (page > 1) {
+      state.controlIdFilters.page = page - 1;
+      renderControlId();
+    }
+  });
+  document.getElementById("btn-cid-next").addEventListener("click", () => {
+    if (page < totalPages) {
+      state.controlIdFilters.page = page + 1;
+      renderControlId();
+    }
   });
   document.getElementById("btn-cid-refresh").addEventListener("click", () => renderControlId());
   document.getElementById("btn-new-cid").addEventListener("click", () => openControlIdUserModal(null));

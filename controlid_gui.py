@@ -10,7 +10,7 @@ import sys
 import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Dict
 
 import pymysql
@@ -41,6 +41,9 @@ def load_saved_config() -> Dict[str, str]:
         "CONTROLID_PASSWORD": os.environ.get("CONTROLID_PASSWORD", "admin"),
         "CONTROLID_POLL_INTERVAL": os.environ.get("CONTROLID_POLL_INTERVAL", "3"),
         "CONTROLID_DEVICE_POLL_INTERVAL": os.environ.get("CONTROLID_DEVICE_POLL_INTERVAL", "5"),
+        "BACKUP_ENABLED": os.environ.get("BACKUP_ENABLED", "1"),
+        "BACKUP_DIR": os.environ.get("BACKUP_DIR", str(Path.home() / "Documents" / "LSEE-ControlID-Backups")),
+        "BACKUP_INTERVAL_HOURS": os.environ.get("BACKUP_INTERVAL_HOURS", "24"),
     }
     cfg_path = get_config_path()
     if cfg_path.exists():
@@ -110,8 +113,8 @@ class ControlIDApp:
     def __init__(self, root: tk.Tk, autostart_mode: bool = False) -> None:
         self.root = root
         self.root.title("LSEE — Sincronização Control iD (iDFace Pro)")
-        self.root.geometry("680x690")
-        self.root.minsize(620, 620)
+        self.root.geometry("720x780")
+        self.root.minsize(660, 700)
 
         self.log_queue: queue.Queue[str] = queue.Queue()
         self.stop_event: threading.Event | None = None
@@ -128,6 +131,7 @@ class ControlIDApp:
             self.vars[k] = tk.StringVar(value=v)
 
         self.autostart_var = tk.BooleanVar(value=is_autostart_enabled())
+        self.backup_enabled_var = tk.BooleanVar(value=self.vars["BACKUP_ENABLED"].get() == "1")
         self.status_var = tk.StringVar(value="Parado")
 
         self._build_ui()
@@ -171,6 +175,27 @@ class ControlIDApp:
 
         btn_test_cid = ttk.Button(cid_frame, text="Testar Control iD", command=self.test_controlid)
         btn_test_cid.grid(row=2, column=3, sticky=tk.E, **pad)
+
+        # --- Auto Backup (Somente Usuários) ---
+        bkp_frame = ttk.LabelFrame(container, text="Auto Backup (Somente Usuários — CSV + Cartões + Templates + Fotos)", padding=10)
+        bkp_frame.pack(fill=tk.X, pady=(0, 10))
+        bkp_frame.columnconfigure(1, weight=1)
+
+        ttk.Label(bkp_frame, text="Pasta de Backup:").grid(row=0, column=0, sticky=tk.W, padx=(4, 6), pady=4)
+        ttk.Entry(bkp_frame, textvariable=self.vars["BACKUP_DIR"]).grid(row=0, column=1, sticky=tk.EW, padx=(0, 6), pady=4)
+        ttk.Button(bkp_frame, text="Pasta...", command=self._choose_backup_dir).grid(row=0, column=2, padx=(0, 6), pady=4)
+
+        bkp_row2 = ttk.Frame(bkp_frame)
+        bkp_row2.grid(row=1, column=0, columnspan=3, sticky=tk.EW, pady=(4, 0))
+        ttk.Checkbutton(
+            bkp_row2,
+            text="Ativar Auto Backup periódico",
+            variable=self.backup_enabled_var,
+        ).pack(side=tk.LEFT)
+        ttk.Label(bkp_row2, text="Intervalo (horas):").pack(side=tk.LEFT, padx=(16, 6))
+        ttk.Entry(bkp_row2, textvariable=self.vars["BACKUP_INTERVAL_HOURS"], width=6).pack(side=tk.LEFT)
+        self.btn_backup_now = ttk.Button(bkp_row2, text="💾 Fazer Backup Agora", command=self.run_backup_now)
+        self.btn_backup_now.pack(side=tk.RIGHT)
 
         # --- Opções e Controles ---
         ctrl_frame = ttk.Frame(container)
@@ -224,6 +249,7 @@ class ControlIDApp:
 
     def _collect_config(self) -> Dict[str, str]:
         cfg = {k: v.get().strip() for k, v in self.vars.items()}
+        cfg["BACKUP_ENABLED"] = "1" if self.backup_enabled_var.get() else "0"
         url = cfg["CONTROLID_URL"]
         if url and not url.startswith(("http://", "https://")):
             url = f"http://{url}"
@@ -233,7 +259,54 @@ class ControlIDApp:
             cfg["DB_PORT"] = "3306"
         if not cfg["CONTROLID_POLL_INTERVAL"]:
             cfg["CONTROLID_POLL_INTERVAL"] = "3"
+        if not cfg["BACKUP_INTERVAL_HOURS"]:
+            cfg["BACKUP_INTERVAL_HOURS"] = "24"
         return cfg
+
+    def _choose_backup_dir(self) -> None:
+        chosen = filedialog.askdirectory(initialdir=self.vars["BACKUP_DIR"].get() or str(Path.home()))
+        if chosen:
+            self.vars["BACKUP_DIR"].set(chosen)
+
+    def run_backup_now(self) -> None:
+        cfg = self.save_config(silent=True)
+        if not cfg["CONTROLID_URL"]:
+            messagebox.showwarning("Atenção", "Preencha o IP do Control iD antes de fazer o backup.")
+            return
+        if not cfg["BACKUP_DIR"]:
+            messagebox.showwarning("Atenção", "Escolha uma pasta para salvar o backup.")
+            return
+
+        self.btn_backup_now.config(state=tk.DISABLED)
+        self.status_var.set("Gerando backup...")
+
+        def _run() -> None:
+            try:
+                client = controlid_sync.ControlIDClient(
+                    cfg["CONTROLID_URL"],
+                    cfg["CONTROLID_LOGIN"],
+                    cfg["CONTROLID_PASSWORD"],
+                )
+                res = controlid_sync.export_users_backup(client, cfg["BACKUP_DIR"])
+                msg = (
+                    f"Backup 'Somente Usuários' gerado!\n\n"
+                    f"Arquivo: {res['path']}\n"
+                    f"Usuários: {res['users']}\n"
+                    f"Fotos: {res['photos']}\n"
+                    f"Cartões: {res['cards']}"
+                )
+                self.root.after(0, lambda: messagebox.showinfo("Backup Control iD", msg))
+            except Exception as exc:
+                self.root.after(0, lambda: messagebox.showerror("Erro no Backup", str(exc)))
+            finally:
+                self.root.after(0, self._on_backup_finished)
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _on_backup_finished(self) -> None:
+        self.btn_backup_now.config(state=tk.NORMAL)
+        if not (self.worker_thread and self.worker_thread.is_alive()):
+            self.status_var.set("Parado")
 
     def save_config(self, silent: bool = False) -> Dict[str, str]:
         cfg = self._collect_config()
