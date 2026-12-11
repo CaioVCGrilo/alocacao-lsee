@@ -1949,6 +1949,135 @@ def _resolve_free_pc_id(
     return available_pcs[0]["id_pc"] if available_pcs else ""
 
 
+def _decode_controlid_photo(photo_b64: str) -> bytes:
+    """Decodifica imagem base64 (JPEG/PNG) enviada pelo painel para gravação no MySQL."""
+    raw = (photo_b64 or "").strip()
+    if not raw:
+        raise ValueError("Foto vazia.")
+    if "," in raw and raw.lower().startswith("data:"):
+        raw = raw.split(",", 1)[1].strip()
+    try:
+        data = base64.b64decode(raw, validate=True)
+    except Exception as exc:
+        raise ValueError("Formato base64 inválido para a foto.") from exc
+    if not data:
+        raise ValueError("Foto vazia.")
+    if len(data) > 2_000_000:
+        raise ValueError("A foto deve ter no máximo 2 MB.")
+    is_jpeg = data.startswith(b"\xff\xd8\xff")
+    is_png = data.startswith(b"\x89PNG\r\n\x1a\n")
+    if not (is_jpeg or is_png):
+        raise ValueError("A foto deve estar em formato JPEG ou PNG.")
+    return data
+
+
+def _sync_person_to_controlid(
+    conn: Any,
+    id_pessoa: str,
+    nome: str,
+    situacao: str,
+    data_saida: str,
+) -> None:
+    """Propaga alterações de status/nome de people para usuário vinculado no Control iD."""
+    if not id_pessoa:
+        return
+    linked = conn.execute(
+        "SELECT id, nome, ativo, controlid_id FROM controlid_users WHERE id_pessoa = ?",
+        (id_pessoa,),
+    ).fetchone()
+    if not linked:
+        return
+    is_active = (situacao == "Ativo") and not bool((data_saida or "").strip())
+    now = _now_iso()
+    if is_active:
+        conn.execute(
+            """
+            UPDATE controlid_users
+            SET nome = ?, ativo = 1, sync_action = 'UPSERT', sync_status = 'PENDING',
+                sync_error = '', updated_at = ?
+            WHERE id = ?
+            """,
+            (nome, now, linked["id"]),
+        )
+    else:
+        if linked["controlid_id"] is not None or linked["ativo"]:
+            conn.execute(
+                """
+                UPDATE controlid_users
+                SET nome = ?, ativo = 0, sync_action = 'DELETE', sync_status = 'PENDING',
+                    sync_error = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (nome, now, linked["id"]),
+            )
+
+
+def _get_controlid_payload(conn: Any) -> Dict[str, Any]:
+    """Monta listagem de usuários do Control iD, status do serviço local e pessoas vinculáveis."""
+    rows = conn.execute(
+        """
+        SELECT
+            cu.id,
+            cu.id_pessoa,
+            cu.controlid_id,
+            cu.nome,
+            cu.registration,
+            cu.ativo,
+            (cu.photo_blob IS NOT NULL AND OCTET_LENGTH(cu.photo_blob) > 0) AS has_photo,
+            cu.photo_updated_at,
+            cu.sync_status,
+            cu.sync_action,
+            COALESCE(cu.sync_error, '') AS sync_error,
+            COALESCE(cu.last_synced_at, '') AS last_synced_at,
+            cu.updated_at,
+            COALESCE(p.situacao, '') AS pessoa_situacao,
+            COALESCE(p.categoria, '') AS pessoa_categoria
+        FROM controlid_users cu
+        LEFT JOIN people p ON p.id_pessoa = cu.id_pessoa
+        ORDER BY cu.ativo DESC, cu.nome ASC, cu.id ASC
+        """
+    ).fetchall()
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["ativo"] = bool(item.get("ativo"))
+        item["has_photo"] = bool(item.get("has_photo"))
+        items.append(item)
+
+    sync_row = conn.execute(
+        """
+        SELECT last_change_log_id, COALESCE(last_heartbeat, '') AS last_heartbeat,
+               COALESCE(device_ip, '') AS device_ip, COALESCE(last_error, '') AS last_error
+        FROM controlid_sync_state WHERE id = 1
+        """
+    ).fetchone()
+    sync_state = dict(sync_row) if sync_row else {
+        "last_change_log_id": 0,
+        "last_heartbeat": "",
+        "device_ip": "",
+        "last_error": "",
+    }
+    worker_online = False
+    hb = (sync_state.get("last_heartbeat") or "").strip()
+    if hb:
+        try:
+            hb_dt = datetime.fromisoformat(hb)
+            if hb_dt.tzinfo is None:
+                hb_dt = hb_dt.replace(tzinfo=timezone.utc)
+            worker_online = (datetime.now(timezone.utc) - hb_dt).total_seconds() <= 35
+        except Exception:
+            worker_online = False
+    sync_state["worker_online"] = worker_online
+
+    people = [
+        dict(p)
+        for p in conn.execute(
+            "SELECT id_pessoa, nome, situacao, categoria FROM people ORDER BY nome ASC"
+        ).fetchall()
+    ]
+    return {"items": items, "sync_state": sync_state, "people": people}
+
+
 class LSEEController:
     """Controlador HTTP agnóstico para páginas estáticas e endpoints REST."""
 
@@ -2720,6 +2849,27 @@ class LSEEController:
                 self._send_json(_get_admin_users_payload(conn))
                 return
 
+            if path == "/api/admin/controlid/users":
+                self._send_json(_get_controlid_payload(conn))
+                return
+
+            if path.startswith("/api/admin/controlid/users/") and path.endswith("/photo"):
+                cid_pk = int(path.split("/")[5])
+                row = conn.execute(
+                    "SELECT photo_blob FROM controlid_users WHERE id = ?",
+                    (cid_pk,),
+                ).fetchone()
+                if not row or not row["photo_blob"]:
+                    raise LookupError("Foto não encontrada.")
+                blob = bytes(row["photo_blob"])
+                ctype = "image/png" if blob.startswith(b"\x89PNG\r\n\x1a\n") else "image/jpeg"
+                resp = Response(blob, status=int(HTTPStatus.OK), mimetype=ctype)
+                resp.headers["Cache-Control"] = "no-store"
+                secure = request.is_secure or is_secure_cookie_env()
+                self._apply_security_headers(resp, secure)
+                self._response = resp
+                return
+
             if path == "/api/admin/release-tutorial":
                 steps = [
                     {
@@ -3282,6 +3432,75 @@ class LSEEController:
                 self._send_json({"ok": True, "counts": counts})
                 return
 
+            if path == "/api/admin/controlid/users":
+                nome = (body.get("nome") or "").strip()
+                if not nome:
+                    raise ValueError("Nome é obrigatório.")
+                registration = (body.get("registration") or "").strip()
+                id_pessoa = (body.get("id_pessoa") or "").strip() or None
+                ativo = bool(body.get("ativo", True))
+                if id_pessoa:
+                    person = conn.execute(
+                        "SELECT id_pessoa FROM people WHERE id_pessoa = ?",
+                        (id_pessoa,),
+                    ).fetchone()
+                    if not person:
+                        raise ValueError("Pessoa vinculada não encontrada na tabela de pessoas.")
+                    existing_link = conn.execute(
+                        "SELECT id FROM controlid_users WHERE id_pessoa = ?",
+                        (id_pessoa,),
+                    ).fetchone()
+                    if existing_link:
+                        raise ValueError("Esta pessoa já possui um cadastro no Control iD.")
+                photo_blob = None
+                photo_updated_at = ""
+                if body.get("photo_base64"):
+                    photo_blob = _decode_controlid_photo(str(body.get("photo_base64")))
+                    photo_updated_at = _now_iso()
+                now = _now_iso()
+                sync_action = "UPSERT" if ativo else "DELETE"
+                cur = conn.execute(
+                    """
+                    INSERT INTO controlid_users(
+                        id_pessoa, nome, registration, ativo, photo_blob, photo_updated_at,
+                        sync_status, sync_action, sync_error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, '', ?)
+                    """,
+                    (
+                        id_pessoa,
+                        nome,
+                        registration,
+                        1 if ativo else 0,
+                        photo_blob,
+                        photo_updated_at,
+                        sync_action,
+                        now,
+                    ),
+                )
+                _log_audit(conn, "CREATE_CONTROLID_USER", f"cid#{cur.lastrowid}", f"Usuário Control iD: {nome}")
+                self._send_json({"id": cur.lastrowid}, status=HTTPStatus.CREATED)
+                return
+
+            if path.startswith("/api/admin/controlid/users/") and path.endswith("/resync"):
+                cid_pk = int(path.split("/")[5])
+                row = conn.execute(
+                    "SELECT id, nome, ativo FROM controlid_users WHERE id = ?",
+                    (cid_pk,),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Usuário Control iD não encontrado.")
+                sync_action = "UPSERT" if row["ativo"] else "DELETE"
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET sync_status = 'PENDING', sync_action = ?, sync_error = '', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (sync_action, _now_iso(), cid_pk),
+                )
+                self._send_json({"ok": True})
+                return
+
             self._send_json({"error": "Rota POST administrativa não encontrada."}, status=HTTPStatus.NOT_FOUND)
 
     def _route_admin_put(self, path: str, body: Dict[str, Any]) -> None:
@@ -3318,6 +3537,10 @@ class LSEEController:
 
             if path.startswith("/api/admin/people/"):
                 p_pk = int(path.split("/")[4])
+                person_row = conn.execute("SELECT id_pessoa FROM people WHERE id = ?", (p_pk,)).fetchone()
+                nome_val = (body.get("nome") or "").strip()
+                situacao_val = (body.get("situacao") or "").strip()
+                data_saida_val = (body.get("data_saida") or "").strip()
                 conn.execute(
                     """
                     UPDATE people
@@ -3326,18 +3549,26 @@ class LSEEController:
                     WHERE id = ?
                     """,
                     (
-                        (body.get("nome") or "").strip(),
+                        nome_val,
                         (body.get("categoria") or "").strip(),
                         _to_opt_int(body.get("ano_entrada")),
                         _validate_semestre(body.get("semestre_entrada")),
-                        (body.get("situacao") or "").strip(),
-                        (body.get("data_saida") or "").strip(),
+                        situacao_val,
+                        data_saida_val,
                         (body.get("observacoes") or "").strip(),
                         (body.get("data_ultimo_upgrade") or "").strip(),
                         p_pk,
                     ),
                 )
-                _log_audit(conn, "UPDATE_PERSON", f"row#{p_pk}", f"Atualizado: {body.get('nome', '')}")
+                if person_row:
+                    _sync_person_to_controlid(
+                        conn,
+                        person_row["id_pessoa"],
+                        nome_val,
+                        situacao_val,
+                        data_saida_val,
+                    )
+                _log_audit(conn, "UPDATE_PERSON", f"row#{p_pk}", f"Atualizado: {nome_val}")
                 self._send_json({"ok": True})
                 return
 
@@ -3552,6 +3783,69 @@ class LSEEController:
                 self._send_json(res)
                 return
 
+            if path.startswith("/api/admin/controlid/users/"):
+                cid_pk = int(path.split("/")[5])
+                existing = conn.execute(
+                    "SELECT id, photo_blob, photo_updated_at FROM controlid_users WHERE id = ?",
+                    (cid_pk,),
+                ).fetchone()
+                if not existing:
+                    raise LookupError("Usuário Control iD não encontrado.")
+                nome = (body.get("nome") or "").strip()
+                if not nome:
+                    raise ValueError("Nome é obrigatório.")
+                registration = (body.get("registration") or "").strip()
+                id_pessoa = (body.get("id_pessoa") or "").strip() or None
+                ativo = bool(body.get("ativo", True))
+                if id_pessoa:
+                    person = conn.execute(
+                        "SELECT id_pessoa FROM people WHERE id_pessoa = ?",
+                        (id_pessoa,),
+                    ).fetchone()
+                    if not person:
+                        raise ValueError("Pessoa vinculada não encontrada na tabela de pessoas.")
+                    other = conn.execute(
+                        "SELECT id FROM controlid_users WHERE id_pessoa = ? AND id <> ?",
+                        (id_pessoa, cid_pk),
+                    ).fetchone()
+                    if other:
+                        raise ValueError("Esta pessoa já está vinculada a outro usuário do Control iD.")
+
+                now = _now_iso()
+                photo_blob = existing["photo_blob"]
+                photo_updated_at = existing["photo_updated_at"] or ""
+                if body.get("remove_photo"):
+                    photo_blob = None
+                    photo_updated_at = ""
+                elif body.get("photo_base64"):
+                    photo_blob = _decode_controlid_photo(str(body.get("photo_base64")))
+                    photo_updated_at = now
+
+                sync_action = "UPSERT" if ativo else "DELETE"
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET id_pessoa = ?, nome = ?, registration = ?, ativo = ?,
+                        photo_blob = ?, photo_updated_at = ?,
+                        sync_status = 'PENDING', sync_action = ?, sync_error = '', updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        id_pessoa,
+                        nome,
+                        registration,
+                        1 if ativo else 0,
+                        photo_blob,
+                        photo_updated_at,
+                        sync_action,
+                        now,
+                        cid_pk,
+                    ),
+                )
+                _log_audit(conn, "UPDATE_CONTROLID_USER", f"cid#{cid_pk}", f"Atualizado: {nome} (ativo={ativo})")
+                self._send_json({"ok": True})
+                return
+
             self._send_json({"error": "Rota PUT administrativa não encontrada."}, status=HTTPStatus.NOT_FOUND)
 
     def _route_admin_delete(self, path: str) -> None:
@@ -3593,6 +3887,30 @@ class LSEEController:
                 req_pk = int(path.split("/")[4])
                 conn.execute("DELETE FROM material_requests WHERE id = ?", (req_pk,))
                 _log_audit(conn, "DELETE_MATERIAL_REQUEST", f"req#{req_pk}", "Solicitação removida")
+                self._send_json({"ok": True})
+                return
+            if path.startswith("/api/admin/controlid/users/"):
+                cid_pk = int(path.split("/")[5])
+                row = conn.execute(
+                    "SELECT id, nome, controlid_id, ativo, sync_status FROM controlid_users WHERE id = ?",
+                    (cid_pk,),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Usuário Control iD não encontrado.")
+                if row["controlid_id"] is None or (not row["ativo"] and row["sync_status"] == "SYNCED"):
+                    conn.execute("DELETE FROM controlid_users WHERE id = ?", (cid_pk,))
+                    _log_audit(conn, "DELETE_CONTROLID_USER", f"cid#{cid_pk}", f"Removido: {row['nome']}")
+                else:
+                    conn.execute(
+                        """
+                        UPDATE controlid_users
+                        SET ativo = 0, sync_action = 'DELETE', sync_status = 'PENDING',
+                            sync_error = '', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (_now_iso(), cid_pk),
+                    )
+                    _log_audit(conn, "DEACTIVATE_CONTROLID_USER", f"cid#{cid_pk}", f"Desativação enfileirada: {row['nome']}")
                 self._send_json({"ok": True})
                 return
             self._send_json({"error": "Rota DELETE administrativa não encontrada."}, status=HTTPStatus.NOT_FOUND)

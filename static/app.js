@@ -72,6 +72,7 @@ const state = {
   alocOnlyActive: true,
   patrimonyFilters: { search: "", responsavel: "", origem: "", local: "" },
   redeFilters: { search: "", categoria: "" },
+  controlIdFilters: { search: "", status: "" },
   tableSorts: {},
   mapFilters: { search: "", room: "", mode: "" },
   mapShowPcs: true,
@@ -1191,6 +1192,9 @@ async function loadActiveTab() {
         break;
       case "rede":
         await renderNetwork();
+        break;
+      case "controlid":
+        await renderControlId();
         break;
       case "solicitacoes":
         await renderRequests();
@@ -4788,6 +4792,325 @@ async function renderNetwork() {
       await apiDownload("/api/admin/network/export-xlsx", null, "Lista_de_IPs_LSEE.xlsx");
       showToast("Planilha .xlsx da lista de IPs gerada!");
     } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
+
+function resizePhotoToJpegDataUrl(file, maxDim = 640, quality = 0.85) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Não foi possível ler o arquivo de imagem."));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("Arquivo selecionado não é uma imagem válida."));
+      img.onload = () => {
+        let w = img.naturalWidth || img.width;
+        let h = img.naturalHeight || img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(canvas.toDataURL("image/jpeg", quality));
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderControlIdSyncBadge(item) {
+  if (item.sync_status === "SYNCED") {
+    return `<span class="badge badge-ok">Sincronizado</span>`;
+  }
+  if (item.sync_status === "ERROR") {
+    return `<span class="badge badge-danger" title="${esc(item.sync_error || "Erro na sincronização")}">Erro</span>`;
+  }
+  const label = item.sync_action === "DELETE" ? "Pendente (Remover)" : "Pendente";
+  return `<span class="badge badge-warn">${label}</span>`;
+}
+
+async function renderControlId() {
+  const el = document.getElementById("tab-controlid");
+  const data = await apiFetch("/api/admin/controlid/users");
+  state.caches.controlidUsers = data.items || [];
+  state.caches.controlidPeople = data.people || [];
+  const syncState = data.sync_state || {};
+
+  const f = state.controlIdFilters;
+  const filtered = (data.items || []).filter((x) => {
+    const q = f.search.toLowerCase();
+    const m1 =
+      !q ||
+      (x.nome || "").toLowerCase().includes(q) ||
+      (x.registration || "").toLowerCase().includes(q) ||
+      (x.id_pessoa || "").toLowerCase().includes(q);
+    let m2 = true;
+    if (f.status === "ACTIVE") m2 = !!x.ativo;
+    else if (f.status === "INACTIVE") m2 = !x.ativo;
+    else if (f.status === "PENDING") m2 = x.sync_status === "PENDING";
+    else if (f.status === "ERROR") m2 = x.sync_status === "ERROR";
+    return m1 && m2;
+  });
+
+  const workerBadge = syncState.worker_online
+    ? `<span class="badge badge-ok">Serviço local: Online${syncState.device_ip ? ` (${esc(syncState.device_ip)})` : ""}</span>`
+    : `<span class="badge badge-warn">Serviço local: Offline</span>`;
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h2 class="card-title">Controle de Acesso — Control iD (${filtered.length})</h2>
+          <p class="muted" style="margin:4px 0 0; font-size:0.85rem;">
+            ${workerBadge}
+            ${syncState.last_heartbeat ? ` · Último sinal: ${esc(syncState.last_heartbeat.replace("T", " ").slice(0, 19))}` : ""}
+            ${syncState.last_error ? ` · <span style="color:var(--danger,#c0392b);">Erro: ${esc(syncState.last_error)}</span>` : ""}
+          </p>
+        </div>
+        <span class="row-actions">
+          <button id="btn-cid-refresh" class="btn btn-secondary btn-sm" type="button">Atualizar</button>
+          <button id="btn-new-cid" class="btn btn-primary btn-sm" type="button">+ Novo Usuário Acesso</button>
+        </span>
+      </div>
+      <div class="card-body">
+        <div class="toolbar">
+          <input id="cid-search" class="input" type="search" placeholder="Buscar por nome, matrícula ou ID_Pessoa..." value="${esc(f.search)}" />
+          <select id="cid-status" class="select">
+            <option value="">Todos os Status</option>
+            <option value="ACTIVE" ${f.status === "ACTIVE" ? "selected" : ""}>Ativos</option>
+            <option value="INACTIVE" ${f.status === "INACTIVE" ? "selected" : ""}>Inativos</option>
+            <option value="PENDING" ${f.status === "PENDING" ? "selected" : ""}>Pendentes</option>
+            <option value="ERROR" ${f.status === "ERROR" ? "selected" : ""}>Com Erro</option>
+          </select>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Foto</th>
+                <th>Nome</th>
+                <th>Matrícula</th>
+                <th>Vínculo Lab (People)</th>
+                <th>Acesso</th>
+                <th>ID Control iD</th>
+                <th>Sincronização</th>
+                <th>Ações</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${filtered.length === 0 ? `<tr><td colspan="8" class="muted">Nenhum usuário encontrado.</td></tr>` : filtered.map((u) => `
+                <tr>
+                  <td>
+                    ${u.has_photo
+                      ? `<img src="/api/admin/controlid/users/${u.id}/photo?t=${encodeURIComponent(u.photo_updated_at || u.updated_at || "")}" alt="${esc(u.nome)}" style="width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" />`
+                      : `<span class="muted" style="font-size:0.8rem;">Sem foto</span>`
+                    }
+                  </td>
+                  <td><strong>${esc(u.nome)}</strong></td>
+                  <td class="mono">${esc(u.registration || "—")}</td>
+                  <td>${u.id_pessoa ? `<span class="mono">${esc(u.id_pessoa)}</span>${u.pessoa_situacao ? ` <span class="muted">(${esc(u.pessoa_situacao)})</span>` : ""}` : `<span class="muted">Somente acesso</span>`}</td>
+                  <td>${u.ativo ? `<span class="badge badge-ok">Ativo</span>` : `<span class="badge badge-danger">Inativo</span>`}</td>
+                  <td class="mono">${u.controlid_id != null ? esc(String(u.controlid_id)) : "—"}</td>
+                  <td>
+                    ${renderControlIdSyncBadge(u)}
+                    ${u.sync_error ? `<div class="muted" style="font-size:0.75rem;color:var(--danger,#c0392b);">${esc(u.sync_error)}</div>` : ""}
+                  </td>
+                  <td class="row-actions">
+                    <button class="btn btn-sm btn-secondary js-edit-cid" data-id="${u.id}" type="button">Editar</button>
+                    <button class="btn btn-sm btn-secondary js-resync-cid" data-id="${u.id}" type="button" title="Forçar reenvio ao Control iD">Reenviar</button>
+                    <button class="btn btn-sm btn-danger js-del-cid" data-id="${u.id}" type="button">${u.ativo ? "Desativar" : "Excluir"}</button>
+                  </td>
+                </tr>
+              `).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById("cid-search").addEventListener("input", (e) => {
+    state.controlIdFilters.search = e.target.value;
+    renderControlId();
+  });
+  document.getElementById("cid-status").addEventListener("change", (e) => {
+    state.controlIdFilters.status = e.target.value;
+    renderControlId();
+  });
+  document.getElementById("btn-cid-refresh").addEventListener("click", () => renderControlId());
+  document.getElementById("btn-new-cid").addEventListener("click", () => openControlIdUserModal(null));
+
+  el.querySelectorAll(".js-edit-cid").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = Number(btn.dataset.id);
+      const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
+      if (user) openControlIdUserModal(user);
+    });
+  });
+
+  el.querySelectorAll(".js-resync-cid").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/admin/controlid/users/${btn.dataset.id}/resync`, { method: "POST" });
+        showToast("Reenvio enfileirado para o Control iD.");
+        await renderControlId();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  el.querySelectorAll(".js-del-cid").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.id);
+      const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
+      if (!user) return;
+      const msg = user.ativo
+        ? `Desativar o acesso de "${user.nome}" no Control iD?`
+        : `Excluir definitivamente o registro de "${user.nome}"?`;
+      if (!confirm(msg)) return;
+      try {
+        await apiFetch(`/api/admin/controlid/users/${id}`, { method: "DELETE" });
+        showToast(user.ativo ? "Desativação enfileirada para o Control iD." : "Registro excluído.");
+        await renderControlId();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+}
+
+function openControlIdUserModal(user) {
+  const isEdit = !!user;
+  const people = state.caches.controlidPeople || [];
+  let pendingPhotoB64 = "";
+  let removePhoto = false;
+
+  openModal(isEdit ? `Editar Acesso — ${user.nome}` : "Novo Usuário de Acesso (Control iD)", `
+    <form id="cid-user-form">
+      <div class="form-grid">
+        <div class="form-field" style="grid-column:1 / -1;">
+          <label for="cid-nome">Nome completo *</label>
+          <input id="cid-nome" class="input" type="text" required value="${esc(user?.nome || "")}" />
+        </div>
+        <div class="form-field">
+          <label for="cid-registration">Matrícula / Registro</label>
+          <input id="cid-registration" class="input" type="text" value="${esc(user?.registration || "")}" placeholder="Ex: 12345678" />
+        </div>
+        <div class="form-field">
+          <label for="cid-id-pessoa">Vincular à Pessoa do Lab (opcional)</label>
+          <select id="cid-id-pessoa" class="select">
+            <option value="">Sem vínculo (somente acesso)</option>
+            ${people.map((p) => `<option value="${esc(p.id_pessoa)}" ${user?.id_pessoa === p.id_pessoa ? "selected" : ""}>${esc(p.nome)} (${esc(p.id_pessoa)} · ${esc(p.situacao)})</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="cid-ativo">Situação do Acesso</label>
+          <select id="cid-ativo" class="select">
+            <option value="1" ${user?.ativo !== false ? "selected" : ""}>Ativo (liberado no Control iD)</option>
+            <option value="0" ${user?.ativo === false ? "selected" : ""}>Inativo (remover/bloquear no Control iD)</option>
+          </select>
+        </div>
+        <div class="form-field">
+          <label for="cid-photo-file">Foto Facial (JPEG/PNG)</label>
+          <input id="cid-photo-file" class="input" type="file" accept="image/jpeg,image/png" />
+        </div>
+      </div>
+      <div id="cid-photo-preview-wrap" style="margin-top:12px; display:flex; align-items:center; gap:12px;">
+        ${user?.has_photo
+          ? `<img id="cid-photo-preview" src="/api/admin/controlid/users/${user.id}/photo?t=${encodeURIComponent(user.photo_updated_at || "")}" alt="Preview" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
+             <button id="btn-cid-remove-photo" class="btn btn-sm btn-secondary" type="button">Remover foto</button>`
+          : `<span class="muted" style="font-size:0.85rem;">Nenhuma foto selecionada.</span>`
+        }
+      </div>
+      <div class="form-actions">
+        <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancelar</button>
+        <button class="btn btn-primary" type="submit">${isEdit ? "Salvar e Sincronizar" : "Cadastrar e Enviar"}</button>
+      </div>
+    </form>
+  `);
+
+  const pessoaSelect = document.getElementById("cid-id-pessoa");
+  const nomeInput = document.getElementById("cid-nome");
+  pessoaSelect.addEventListener("change", () => {
+    if (!nomeInput.value.trim() && pessoaSelect.value) {
+      const p = people.find((x) => x.id_pessoa === pessoaSelect.value);
+      if (p) nomeInput.value = p.nome;
+    }
+  });
+
+  const bindRemoveBtn = () => {
+    const btnRem = document.getElementById("btn-cid-remove-photo");
+    if (btnRem) {
+      btnRem.addEventListener("click", () => {
+        pendingPhotoB64 = "";
+        removePhoto = true;
+        document.getElementById("cid-photo-file").value = "";
+        document.getElementById("cid-photo-preview-wrap").innerHTML = `<span class="muted" style="font-size:0.85rem;">Foto será removida ao salvar.</span>`;
+      });
+    }
+  };
+  bindRemoveBtn();
+
+  document.getElementById("cid-photo-file").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      pendingPhotoB64 = await resizePhotoToJpegDataUrl(file);
+      removePhoto = false;
+      document.getElementById("cid-photo-preview-wrap").innerHTML = `
+        <img id="cid-photo-preview" src="${pendingPhotoB64}" alt="Preview" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
+        <button id="btn-cid-remove-photo" class="btn btn-sm btn-secondary" type="button">Remover foto</button>
+      `;
+      bindRemoveBtn();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("cid-user-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      nome: nomeInput.value.trim(),
+      registration: document.getElementById("cid-registration").value.trim(),
+      id_pessoa: pessoaSelect.value || "",
+      ativo: document.getElementById("cid-ativo").value === "1",
+    };
+    if (pendingPhotoB64) payload.photo_base64 = pendingPhotoB64;
+    if (removePhoto) payload.remove_photo = true;
+
+    try {
+      if (isEdit) {
+        await apiFetch(`/api/admin/controlid/users/${user.id}`, {
+          method: "PUT",
+          body: JSON.stringify(payload),
+        });
+        showToast("Usuário atualizado e enfileirado para o Control iD.");
+      } else {
+        await apiFetch("/api/admin/controlid/users", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        showToast("Usuário cadastrado e enfileirado para o Control iD.");
+      }
+      closeModal();
+      await renderControlId();
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+}
       showToast(err.message, true);
     }
   });

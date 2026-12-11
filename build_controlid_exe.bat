@@ -1,0 +1,21 @@
+@echo off
+cd /d "%~dp0"
+echo Verificando PyInstaller...
+python -m PyInstaller --version >nul 2>&1
+if errorlevel 1 (
+    echo Instalando PyInstaller...
+    pip install pyinstaller
+)
+
+echo Gerando executavel LSEE-ControlID-Sync.exe...
+python -m PyInstaller --noconfirm --onefile --windowed --name "LSEE-ControlID-Sync" controlid_gui.py
+
+if errorlevel 1 (
+    echo Falha ao gerar executavel.
+    pause
+    exit /b 1
+)
+
+echo.
+echo Executavel gerado em: dist\LSEE-ControlID-Sync.exe
+pause

@@ -36,6 +36,8 @@ EXPECTED_TABLES = frozenset(
         "admin_chat_messages",
         "admin_dismissal_requests",
         "audit_log",
+        "controlid_users",
+        "controlid_sync_state",
     }
 )
 
@@ -384,6 +386,34 @@ SCHEMA_STATEMENTS = [
         actor VARCHAR(255) DEFAULT ''
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
+    """
+    CREATE TABLE IF NOT EXISTS controlid_users (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        id_pessoa VARCHAR(100) UNIQUE,
+        controlid_id BIGINT UNIQUE,
+        nome VARCHAR(255) NOT NULL,
+        registration VARCHAR(100),
+        ativo TINYINT NOT NULL DEFAULT 1,
+        photo_blob MEDIUMBLOB,
+        photo_updated_at VARCHAR(100),
+        sync_status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+        sync_action VARCHAR(32) NOT NULL DEFAULT 'UPSERT',
+        sync_error TEXT,
+        last_synced_at VARCHAR(100),
+        updated_at VARCHAR(100) NOT NULL,
+        INDEX idx_controlid_sync_status (sync_status),
+        INDEX idx_controlid_id_pessoa (id_pessoa)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS controlid_sync_state (
+        id INT PRIMARY KEY,
+        last_change_log_id BIGINT NOT NULL DEFAULT 0,
+        last_heartbeat VARCHAR(100),
+        device_ip VARCHAR(100),
+        last_error TEXT
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    """,
 ]
 
 
@@ -518,6 +548,9 @@ def ensure_default_params(conn: MySQLConnectionWrapper) -> None:
     conn.execute(
         "INSERT IGNORE INTO site_contents(`key`, content, updated_at) VALUES (?, ?, '')",
         ("usage_rules", DEFAULT_USAGE_RULES),
+    )
+    conn.execute(
+        "INSERT IGNORE INTO controlid_sync_state(id, last_change_log_id) VALUES (1, 0)"
     )
 
 

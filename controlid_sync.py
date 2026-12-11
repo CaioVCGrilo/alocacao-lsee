@@ -1,0 +1,479 @@
+"""Serviço local 24h de sincronização bidirecional entre MySQL e Control iD (iDFace Pro).
+
+Executa na máquina local (mesma rede do Control iD) e conecta diretamente ao MySQL,
+sem consumir requisições da Vercel.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
+
+from dotenv import load_dotenv
+
+from app.config import BASE_DIR
+from app.db import ensure_schema_initialized, get_connection
+
+load_dotenv(BASE_DIR / ".env")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+log = logging.getLogger("controlid_sync")
+
+_RUNNING = True
+
+
+def _handle_stop(signum: int, _frame: Any) -> None:
+    global _RUNNING
+    log.info("Sinal %s recebido. Encerrando serviço...", signum)
+    _RUNNING = False
+
+
+signal.signal(signal.SIGINT, _handle_stop)
+signal.signal(signal.SIGTERM, _handle_stop)
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class ControlIDClient:
+    """Cliente HTTP para a API REST da linha de acesso Control iD (modo Standalone)."""
+
+    def __init__(self, base_url: str, login_user: str, password: str, timeout: int = 10) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.login_user = login_user
+        self.password = password
+        self.timeout = timeout
+        self.session: Optional[str] = None
+
+    def _raw_request(
+        self,
+        path: str,
+        data: Optional[bytes] = None,
+        content_type: str = "application/json",
+        method: str = "POST",
+    ) -> bytes:
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, data=data, method=method)
+        if content_type:
+            req.add_header("Content-Type", content_type)
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return resp.read()
+
+    def login(self) -> str:
+        payload = json.dumps({"login": self.login_user, "password": self.password}).encode("utf-8")
+        raw = self._raw_request("/login.fcgi", data=payload)
+        data = json.loads(raw.decode("utf-8"))
+        token = data.get("session")
+        if not token:
+            raise RuntimeError(f"Falha no login Control iD: {data}")
+        self.session = str(token)
+        return self.session
+
+    def _ensure_session(self) -> str:
+        if not self.session:
+            return self.login()
+        return self.session
+
+    def post_json(self, endpoint: str, body: Dict[str, Any], retry_auth: bool = True) -> Dict[str, Any]:
+        session = self._ensure_session()
+        sep = "&" if "?" in endpoint else "?"
+        path = f"{endpoint}{sep}session={urllib.parse.quote(session)}"
+        payload = json.dumps(body).encode("utf-8")
+        try:
+            raw = self._raw_request(path, data=payload, content_type="application/json")
+            return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry_auth:
+                self.session = None
+                return self.post_json(endpoint, body, retry_auth=False)
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} em {endpoint}: {err_body}") from exc
+
+    def create_user(self, name: str, registration: str = "") -> int:
+        res = self.post_json(
+            "/create_objects.fcgi",
+            {
+                "object": "users",
+                "values": [{"name": name, "registration": registration or ""}],
+            },
+        )
+        ids = res.get("ids") or []
+        if not ids:
+            raise RuntimeError(f"Control iD não retornou ID ao criar usuário: {res}")
+        return int(ids[0])
+
+    def modify_user(self, controlid_id: int, name: str, registration: str = "") -> None:
+        self.post_json(
+            "/modify_objects.fcgi",
+            {
+                "object": "users",
+                "values": {"name": name, "registration": registration or ""},
+                "where": {"users": {"id": int(controlid_id)}},
+            },
+        )
+
+    def destroy_user(self, controlid_id: int) -> None:
+        self.post_json(
+            "/destroy_objects.fcgi",
+            {
+                "object": "users",
+                "where": {"users": {"id": int(controlid_id)}},
+            },
+        )
+
+    def set_user_image(self, controlid_id: int, image_bytes: bytes, retry_auth: bool = True) -> None:
+        session = self._ensure_session()
+        ts = int(time.time())
+        path = (
+            f"/user_set_image.fcgi?user_id={int(controlid_id)}"
+            f"&timestamp={ts}&match=1&session={urllib.parse.quote(session)}"
+        )
+        try:
+            raw = self._raw_request(path, data=image_bytes, content_type="application/octet-stream")
+            if raw:
+                res = json.loads(raw.decode("utf-8"))
+                if isinstance(res, dict) and res.get("errors"):
+                    raise RuntimeError(f"Erro ao gravar foto no Control iD: {res['errors']}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry_auth:
+                self.session = None
+                self.set_user_image(controlid_id, image_bytes, retry_auth=False)
+                return
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise RuntimeError(f"HTTP {exc.code} em user_set_image.fcgi: {err_body}") from exc
+
+    def get_user_image(self, controlid_id: int, retry_auth: bool = True) -> Optional[bytes]:
+        session = self._ensure_session()
+        path = f"/user_get_image.fcgi?user_id={int(controlid_id)}&session={urllib.parse.quote(session)}"
+        try:
+            raw = self._raw_request(path, data=b"", content_type="application/json")
+            if raw and (raw.startswith(b"\xff\xd8\xff") or raw.startswith(b"\x89PNG\r\n\x1a\n")):
+                return raw
+            return None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401 and retry_auth:
+                self.session = None
+                return self.get_user_image(controlid_id, retry_auth=False)
+            if exc.code == 404:
+                return None
+            return None
+
+    def load_user(self, controlid_id: int) -> Optional[Dict[str, Any]]:
+        res = self.post_json(
+            "/load_objects.fcgi",
+            {
+                "object": "users",
+                "where": {"users": {"id": int(controlid_id)}},
+            },
+        )
+        users = res.get("users") or []
+        return users[0] if users else None
+
+    def load_change_logs(self, after_id: int) -> List[Dict[str, Any]]:
+        res = self.post_json(
+            "/load_objects.fcgi",
+            {
+                "object": "change_logs",
+                "where": {"change_logs": {"id": {">": int(after_id)}}},
+                "order": ["id"],
+                "limit": 100,
+            },
+        )
+        return list(res.get("change_logs") or [])
+
+
+def _push_pending_to_device(
+    conn: Any,
+    client: ControlIDClient,
+    ignore_until: Dict[int, float],
+) -> None:
+    pending = conn.execute(
+        """
+        SELECT id, controlid_id, nome, registration, ativo, photo_blob, sync_action
+        FROM controlid_users
+        WHERE sync_status = 'PENDING'
+        ORDER BY updated_at ASC, id ASC
+        LIMIT 20
+        """
+    ).fetchall()
+
+    for row in pending:
+        uid = row["id"]
+        cid = row["controlid_id"]
+        action = (row["sync_action"] or "UPSERT").upper()
+        nome = row["nome"]
+        reg = row["registration"] or ""
+        try:
+            if action == "DELETE" or not row["ativo"]:
+                if cid is not None:
+                    ignore_until[int(cid)] = time.monotonic() + 15.0
+                    try:
+                        client.destroy_user(int(cid))
+                    except RuntimeError as exc:
+                        if "not found" not in str(exc).lower():
+                            raise
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET controlid_id = NULL, sync_status = 'SYNCED', sync_error = '', last_synced_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now_iso(), uid),
+                )
+                conn.commit()
+                log.info("Removido do Control iD: %s (cid=%s)", nome, cid)
+            else:
+                if cid is None:
+                    new_cid = client.create_user(nome, reg)
+                    cid = new_cid
+                    ignore_until[int(cid)] = time.monotonic() + 15.0
+                else:
+                    ignore_until[int(cid)] = time.monotonic() + 15.0
+                    try:
+                        client.modify_user(int(cid), nome, reg)
+                    except RuntimeError:
+                        cid = client.create_user(nome, reg)
+                        ignore_until[int(cid)] = time.monotonic() + 15.0
+
+                if row["photo_blob"]:
+                    client.set_user_image(int(cid), bytes(row["photo_blob"]))
+
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET controlid_id = ?, sync_status = 'SYNCED', sync_error = '', last_synced_at = ?
+                    WHERE id = ?
+                    """,
+                    (int(cid), _now_iso(), uid),
+                )
+                conn.commit()
+                log.info("Sincronizado para Control iD: %s (cid=%s)", nome, cid)
+        except Exception as exc:
+            conn.rollback()
+            conn.execute(
+                """
+                UPDATE controlid_users
+                SET sync_status = 'ERROR', sync_error = ?
+                WHERE id = ?
+                """,
+                (str(exc)[:500], uid),
+            )
+            conn.commit()
+            log.error("Erro ao sincronizar usuário id=%s (%s): %s", uid, nome, exc)
+
+
+def _pull_changes_from_device(
+    conn: Any,
+    client: ControlIDClient,
+    ignore_until: Dict[int, float],
+) -> None:
+    state_row = conn.execute(
+        "SELECT last_change_log_id FROM controlid_sync_state WHERE id = 1"
+    ).fetchone()
+    last_id = int(state_row["last_change_log_id"]) if state_row else 0
+
+    changes = client.load_change_logs(last_id)
+    if not changes:
+        return
+
+    max_id = last_id
+    for ch in changes:
+        ch_id = int(ch.get("id") or 0)
+        if ch_id > max_id:
+            max_id = ch_id
+
+        obj_name = str(ch.get("object") or "").lower()
+        ch_type = str(ch.get("type") or "").lower()
+        obj_id = ch.get("object_id")
+        if obj_id is None or obj_name not in ("users", "face_templates", "templates"):
+            continue
+        cid = int(obj_id)
+
+        exp = ignore_until.get(cid, 0.0)
+        if time.monotonic() < exp:
+            continue
+
+        if obj_name == "users" and ch_type == "deleted":
+            existing = conn.execute(
+                "SELECT id, nome FROM controlid_users WHERE controlid_id = ?",
+                (cid,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET ativo = 0, controlid_id = NULL, sync_status = 'SYNCED',
+                        sync_action = 'DELETE', sync_error = '', last_synced_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (_now_iso(), _now_iso(), existing["id"]),
+                )
+                log.info("Usuário excluído no Control iD refletido no MySQL: %s (cid=%s)", existing["nome"], cid)
+            continue
+
+        if obj_name == "users":
+            dev_user = client.load_user(cid)
+            if not dev_user:
+                continue
+            nome = (dev_user.get("name") or f"Usuário {cid}").strip()
+            reg = (dev_user.get("registration") or "").strip()
+            photo = client.get_user_image(cid)
+            now = _now_iso()
+
+            existing = conn.execute(
+                "SELECT id, photo_blob FROM controlid_users WHERE controlid_id = ?",
+                (cid,),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE controlid_users
+                    SET nome = ?, registration = ?, ativo = 1,
+                        photo_blob = COALESCE(?, photo_blob),
+                        photo_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE photo_updated_at END,
+                        sync_status = 'SYNCED', sync_action = 'UPSERT', sync_error = '',
+                        last_synced_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (nome, reg, photo, photo, now, now, now, existing["id"]),
+                )
+                log.info("Usuário atualizado do Control iD -> MySQL: %s (cid=%s)", nome, cid)
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO controlid_users(
+                        controlid_id, nome, registration, ativo, photo_blob, photo_updated_at,
+                        sync_status, sync_action, sync_error, last_synced_at, updated_at
+                    ) VALUES (?, ?, ?, 1, ?, ?, 'SYNCED', 'UPSERT', '', ?, ?)
+                    """,
+                    (cid, nome, reg, photo, now if photo else "", now, now),
+                )
+                log.info("Novo usuário do Control iD -> MySQL: %s (cid=%s)", nome, cid)
+
+    conn.execute(
+        "UPDATE controlid_sync_state SET last_change_log_id = ? WHERE id = 1",
+        (max_id,),
+    )
+    conn.commit()
+
+
+def _update_heartbeat(conn: Any, device_ip: str, last_error: str = "") -> None:
+    conn.execute(
+        """
+        INSERT INTO controlid_sync_state(id, last_change_log_id, last_heartbeat, device_ip, last_error)
+        VALUES (1, 0, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE last_heartbeat = VALUES(last_heartbeat),
+                                device_ip = VALUES(device_ip),
+                                last_error = VALUES(last_error)
+        """,
+        (_now_iso(), device_ip, last_error[:500]),
+    )
+    conn.commit()
+
+
+def run_sync_loop(
+    stop_event: Optional[threading.Event] = None,
+    on_status: Optional[Callable[[str, str], None]] = None,
+) -> int:
+    device_url = os.environ.get("CONTROLID_URL", "").strip()
+    if not device_url:
+        msg = "Defina CONTROLID_URL (ex: http://192.168.0.129)"
+        log.error(msg)
+        if on_status:
+            on_status("ERROR", msg)
+        return 1
+
+    if not device_url.startswith(("http://", "https://")):
+        device_url = f"http://{device_url}"
+
+    device_login = os.environ.get("CONTROLID_LOGIN", "admin").strip()
+    device_password = os.environ.get("CONTROLID_PASSWORD", "admin")
+    poll_interval = max(1.0, float(os.environ.get("CONTROLID_POLL_INTERVAL", "3")))
+    device_poll_interval = max(2.0, float(os.environ.get("CONTROLID_DEVICE_POLL_INTERVAL", "5")))
+    device_host = urllib.parse.urlparse(device_url).hostname or device_url
+
+    client = ControlIDClient(device_url, device_login, device_password)
+    ignore_until: Dict[int, float] = {}
+
+    log.info("Iniciando serviço Control iD Sync -> %s", device_url)
+    if on_status:
+        on_status("STARTING", f"Conectando a {device_host}...")
+
+    conn = None
+    last_device_poll = 0.0
+    last_hb = 0.0
+
+    def _should_stop() -> bool:
+        if stop_event is not None and stop_event.is_set():
+            return True
+        return not _RUNNING
+
+    while not _should_stop():
+        try:
+            if conn is None:
+                conn = get_connection()
+                ensure_schema_initialized(conn)
+                log.info("Conectado ao MySQL com sucesso.")
+
+            _push_pending_to_device(conn, client, ignore_until)
+
+            now_mono = time.monotonic()
+            if now_mono - last_device_poll >= device_poll_interval:
+                _pull_changes_from_device(conn, client, ignore_until)
+                last_device_poll = now_mono
+
+            if now_mono - last_hb >= 10.0:
+                _update_heartbeat(conn, device_host, "")
+                last_hb = now_mono
+                if on_status:
+                    on_status("RUNNING", f"Online · {device_host}")
+        except Exception as exc:
+            log.error("Erro no ciclo de sincronização: %s", exc)
+            if on_status:
+                on_status("ERROR", str(exc))
+            if conn is not None:
+                try:
+                    _update_heartbeat(conn, device_host, str(exc))
+                except Exception:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    conn = None
+        for _ in range(int(poll_interval * 5)):
+            if _should_stop():
+                break
+            time.sleep(0.2)
+
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    log.info("Serviço encerrado.")
+    if on_status:
+        on_status("STOPPED", "Serviço parado")
+    return 0
+
+
+def main() -> int:
+    return run_sync_loop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
