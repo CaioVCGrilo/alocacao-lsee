@@ -509,8 +509,8 @@ def import_all_users_from_device(
     }
 
 
-def export_users_backup(client: ControlIDClient, backup_dir: str | Path, keep_last: int = 30) -> Dict[str, Any]:
-    """Gera backup .zip no formato 'Somente Usuários' (users, templates, cards e fotos)."""
+def export_users_backup(client: ControlIDClient, backup_dir: str | Path, retention_days: int = 30) -> Dict[str, Any]:
+    """Gera backup .zip no formato 'Somente Usuários' e mantém os últimos 30 dias."""
     target_dir = Path(backup_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     ts_label = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -570,11 +570,12 @@ def export_users_backup(client: ControlIDClient, backup_dir: str | Path, keep_la
                 zf.writestr(f"user_images/{cid}.{ext}", img)
                 photos_count += 1
 
-    # Retém apenas os últimos backups
-    backups = sorted(target_dir.glob("controlid_somente_usuarios_*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for old_file in backups[keep_last:]:
+    # Mantém backups dos últimos 30 dias e remove os mais antigos
+    cutoff_ts = time.time() - (max(1, int(retention_days)) * 86400.0)
+    for old_file in target_dir.glob("controlid_somente_usuarios_*.zip"):
         try:
-            old_file.unlink()
+            if old_file != zip_path and old_file.stat().st_mtime < cutoff_ts:
+                old_file.unlink()
         except Exception:
             pass
 
@@ -591,6 +592,44 @@ def export_users_backup(client: ControlIDClient, backup_dir: str | Path, keep_la
         "photos": photos_count,
         "cards": len(cards),
     }
+
+
+def sync_missing_device_users_on_startup(conn: Any, client: ControlIDClient) -> int:
+    """Verifica na inicialização se há usuários no Control iD ausentes no MySQL e os importa."""
+    device_users = client.load_all_users()
+    existing_rows = conn.execute(
+        "SELECT controlid_id FROM controlid_users WHERE controlid_id IS NOT NULL"
+    ).fetchall()
+    existing_ids = {int(r["controlid_id"]) for r in existing_rows}
+
+    missing = [u for u in device_users if int(u["id"]) not in existing_ids]
+    if not missing:
+        log.info("Verificação inicial: todos os %d usuários do Control iD já estão no MySQL.", len(device_users))
+        return 0
+
+    log.info("Verificação inicial: encontrados %d usuário(s) no Control iD ausentes no MySQL. Importando...", len(missing))
+    now = _now_iso()
+    imported = 0
+    for dev_user in missing:
+        cid = int(dev_user["id"])
+        nome = (dev_user.get("name") or f"Usuário {cid}").strip()
+        reg = (dev_user.get("registration") or "").strip()
+        photo = client.get_user_image(cid)
+        conn.execute(
+            """
+            INSERT INTO controlid_users(
+                controlid_id, nome, registration, ativo, photo_blob, photo_updated_at,
+                sync_status, sync_action, sync_error, last_synced_at, updated_at
+            ) VALUES (?, ?, ?, 1, ?, ?, 'SYNCED', 'UPSERT', '', ?, ?)
+            """,
+            (cid, nome, reg, photo, now if photo else "", now, now),
+        )
+        imported += 1
+        if imported % 20 == 0:
+            conn.commit()
+    conn.commit()
+    log.info("Verificação inicial concluída: %d usuário(s) importado(s) do Control iD.", imported)
+    return imported
 
 
 def _maybe_run_auto_backup(client: ControlIDClient) -> None:
@@ -661,6 +700,7 @@ def run_sync_loop(
         on_status("STARTING", f"Conectando a {device_host}...")
 
     conn = None
+    startup_checked = False
     last_device_poll = 0.0
     last_hb = 0.0
 
@@ -675,6 +715,10 @@ def run_sync_loop(
                 conn = get_connection()
                 ensure_schema_initialized(conn)
                 log.info("Conectado ao MySQL com sucesso.")
+
+            if not startup_checked:
+                sync_missing_device_users_on_startup(conn, client)
+                startup_checked = True
 
             _push_pending_to_device(conn, client, ignore_until)
 
