@@ -5121,12 +5121,45 @@ async function renderControlId() {
   });
 }
 
+function formatCpfInput(raw) {
+  const digits = String(raw || "").replace(/\D/g, "").slice(0, 11);
+  if (digits.length <= 3) return digits;
+  if (digits.length <= 6) return `${digits.slice(0, 3)}.${digits.slice(3)}`;
+  if (digits.length <= 9) return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6)}`;
+  return `${digits.slice(0, 3)}.${digits.slice(3, 6)}.${digits.slice(6, 9)}-${digits.slice(9)}`;
+}
+
+function formatPhoneInput(raw) {
+  const digits = String(raw || "").replace(/\D/g, "").slice(0, 11);
+  if (!digits) return "";
+  if (digits.length <= 2) return `(${digits}`;
+  if (digits.length <= 6) return `(${digits.slice(0, 2)}) ${digits.slice(2)}`;
+  if (digits.length <= 10) return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+}
+
 function openControlIdUserModal(user) {
   const isEdit = !!user;
   const people = state.caches.controlidPeople || [];
   const advisors = state.caches.controlidAdvisors || [];
+  const canWebcam = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
   let pendingPhotoB64 = "";
   let removePhoto = false;
+  let webcamStream = null;
+
+  const stopWebcam = () => {
+    if (webcamStream) {
+      webcamStream.getTracks().forEach((t) => {
+        try { t.stop(); } catch (_) {}
+      });
+      webcamStream = null;
+    }
+    const camWrap = document.getElementById("cid-webcam-wrap");
+    if (camWrap) {
+      camWrap.classList.add("hidden");
+      camWrap.innerHTML = "";
+    }
+  };
 
   openModal(isEdit ? `Editar Acesso — ${user.nome}` : "Novo Usuário de Acesso (Control iD)", `
     <form id="cid-user-form">
@@ -5141,11 +5174,11 @@ function openControlIdUserModal(user) {
         </div>
         <div class="form-field">
           <label for="cid-cpf">CPF</label>
-          <input id="cid-cpf" class="input mono" type="text" value="${esc(user?.cpf || "")}" placeholder="000.000.000-00" />
+          <input id="cid-cpf" class="input mono" type="text" maxlength="14" inputmode="numeric" value="${esc(formatCpfInput(user?.cpf || ""))}" placeholder="000.000.000-00" />
         </div>
         <div class="form-field">
           <label for="cid-telefone">Telefone</label>
-          <input id="cid-telefone" class="input" type="text" value="${esc(user?.telefone || "")}" placeholder="(16) 99999-9999" />
+          <input id="cid-telefone" class="input" type="text" maxlength="15" inputmode="tel" value="${esc(formatPhoneInput(user?.telefone || ""))}" placeholder="(16) 99999-9999" />
         </div>
         <div class="form-field">
           <label for="cid-nascimento">Data de Nascimento</label>
@@ -5178,9 +5211,13 @@ function openControlIdUserModal(user) {
         </div>
         <div class="form-field">
           <label for="cid-photo-file">Foto Facial (JPEG/PNG)</label>
-          <input id="cid-photo-file" class="input" type="file" accept="image/jpeg,image/png" />
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <input id="cid-photo-file" class="input" type="file" accept="image/jpeg,image/png" style="flex:1;min-width:160px;" />
+            ${canWebcam ? `<button id="btn-cid-open-webcam" class="btn btn-sm btn-secondary" type="button">📷 Webcam</button>` : ""}
+          </div>
         </div>
       </div>
+      <div id="cid-webcam-wrap" class="hidden" style="margin-top:12px;padding:10px;border:1px solid var(--border);border-radius:8px;background:var(--surface-alt,#f8fafc);"></div>
       <div id="cid-photo-preview-wrap" style="margin-top:12px; display:flex; align-items:center; gap:12px;">
         ${user?.has_photo
           ? `<img id="cid-photo-preview" src="/api/admin/controlid/users/${user.id}/photo?t=${encodeURIComponent(user.photo_updated_at || "")}" alt="Preview" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
@@ -5189,11 +5226,23 @@ function openControlIdUserModal(user) {
         }
       </div>
       <div class="form-actions">
-        <button class="btn btn-secondary" type="button" onclick="closeModal()">Cancelar</button>
+        <button id="btn-cid-cancel" class="btn btn-secondary" type="button">Cancelar</button>
         <button class="btn btn-primary" type="submit">${isEdit ? "Salvar e Sincronizar" : "Cadastrar e Enviar"}</button>
       </div>
     </form>
   `);
+
+  document.getElementById("cid-cpf").addEventListener("input", (e) => {
+    e.target.value = formatCpfInput(e.target.value);
+  });
+  document.getElementById("cid-telefone").addEventListener("input", (e) => {
+    e.target.value = formatPhoneInput(e.target.value);
+  });
+  document.getElementById("btn-cid-cancel").addEventListener("click", () => {
+    stopWebcam();
+    closeModal();
+  });
+  document.getElementById("modal-close")?.addEventListener("click", stopWebcam, { once: true });
 
   const pessoaSelect = document.getElementById("cid-id-pessoa");
   const nomeInput = document.getElementById("cid-nome");
@@ -5223,6 +5272,7 @@ function openControlIdUserModal(user) {
     try {
       pendingPhotoB64 = await resizePhotoToJpegDataUrl(file);
       removePhoto = false;
+      stopWebcam();
       document.getElementById("cid-photo-preview-wrap").innerHTML = `
         <img id="cid-photo-preview" src="${pendingPhotoB64}" alt="Preview" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
         <button id="btn-cid-remove-photo" class="btn btn-sm btn-secondary" type="button">Remover foto</button>
@@ -5230,6 +5280,65 @@ function openControlIdUserModal(user) {
       bindRemoveBtn();
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  document.getElementById("btn-cid-open-webcam")?.addEventListener("click", async () => {
+    const camWrap = document.getElementById("cid-webcam-wrap");
+    if (!camWrap) return;
+    if (webcamStream) {
+      stopWebcam();
+      return;
+    }
+    try {
+      webcamStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false,
+      });
+      camWrap.classList.remove("hidden");
+      camWrap.innerHTML = `
+        <div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
+          <video id="cid-webcam-video" autoplay playsinline muted style="max-width:100%;max-height:240px;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
+          <div class="row-actions">
+            <button id="btn-cid-capture" class="btn btn-sm btn-primary" type="button">Capturar Foto</button>
+            <button id="btn-cid-close-cam" class="btn btn-sm btn-secondary" type="button">Fechar Câmera</button>
+          </div>
+        </div>
+      `;
+      const video = document.getElementById("cid-webcam-video");
+      video.srcObject = webcamStream;
+      document.getElementById("btn-cid-close-cam").addEventListener("click", stopWebcam);
+      document.getElementById("btn-cid-capture").addEventListener("click", () => {
+        if (!video.videoWidth || !video.videoHeight) return;
+        let w = video.videoWidth;
+        let h = video.videoHeight;
+        const maxDim = 640;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        canvas.getContext("2d").drawImage(video, 0, 0, w, h);
+        pendingPhotoB64 = canvas.toDataURL("image/jpeg", 0.85);
+        removePhoto = false;
+        document.getElementById("cid-photo-file").value = "";
+        document.getElementById("cid-photo-preview-wrap").innerHTML = `
+          <img id="cid-photo-preview" src="${pendingPhotoB64}" alt="Preview" style="width:72px;height:72px;object-fit:cover;border-radius:8px;border:1px solid var(--border);" />
+          <button id="btn-cid-remove-photo" class="btn btn-sm btn-secondary" type="button">Remover foto</button>
+        `;
+        bindRemoveBtn();
+        stopWebcam();
+      });
+    } catch (err) {
+      stopWebcam();
+      showToast("Não foi possível acessar a webcam: " + (err.message || "permissão negada"), true);
     }
   });
 
@@ -5263,6 +5372,7 @@ function openControlIdUserModal(user) {
         });
         showToast("Usuário cadastrado e enfileirado para o Control iD.");
       }
+      stopWebcam();
       closeModal();
       await renderControlId();
     } catch (err) {
