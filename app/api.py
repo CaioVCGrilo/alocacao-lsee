@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from flask import Flask, Response, request
 
-from .access_term_doc import build_access_term_docx, build_access_term_pdf
+from .access_term_doc import build_access_term_pdf
 from .auth import (
     authenticate_admin_user,
     create_session_token,
@@ -2195,13 +2195,13 @@ def _get_controlid_payload(
         like_q = f"%{q}%"
         where_clauses.append(
             "("
-            "cu.nome LIKE ? OR COALESCE(cu.registration, '') LIKE ? "
+            "cu.nome LIKE ? OR COALESCE(cu.nome_completo, '') LIKE ? OR COALESCE(cu.registration, '') LIKE ? "
             "OR COALESCE(cu.id_pessoa, '') LIKE ? OR COALESCE(cu.cpf, '') LIKE ? "
             "OR COALESCE(cu.email, '') LIKE ? OR COALESCE(cu.telefone, '') LIKE ? "
             "OR COALESCE(o.nome, '') LIKE ?"
             ")"
         )
-        params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q])
+        params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q, like_q])
     st = (status or "").strip().upper()
     if st == "ACTIVE":
         where_clauses.append("cu.ativo = 1")
@@ -2237,6 +2237,7 @@ def _get_controlid_payload(
             COALESCE(o.categoria, '') AS orientador_categoria,
             cu.controlid_id,
             cu.nome,
+            COALESCE(cu.nome_completo, '') AS nome_completo,
             cu.registration,
             COALESCE(cu.cpf, '') AS cpf,
             COALESCE(cu.telefone, '') AS telefone,
@@ -3144,11 +3145,13 @@ class LSEEController:
                 self._response = resp
                 return
 
-            if path.startswith("/api/admin/controlid/users/") and (path.endswith("/term.pdf") or path.endswith("/term.docx")):
+            if path.startswith("/api/admin/controlid/users/") and path.endswith("/term.pdf"):
                 cid_pk = int(path.split("/")[5])
                 row = conn.execute(
                     """
-                    SELECT cu.id, cu.nome, cu.registration,
+                    SELECT cu.id, cu.nome,
+                           COALESCE(cu.nome_completo, '') AS nome_completo,
+                           cu.registration,
                            COALESCE(cu.cpf, '') AS cpf,
                            COALESCE(cu.telefone, '') AS telefone,
                            COALESCE(cu.data_nascimento, '') AS data_nascimento,
@@ -3163,19 +3166,11 @@ class LSEEController:
                 if not row:
                     raise LookupError("Usuário Control iD não encontrado.")
                 user_dict = dict(row)
-                safe_user = re.sub(r"[^A-Za-z0-9_-]", "_", user_dict["nome"] or "usuario").strip("_") or "usuario"
-                if path.endswith("/term.pdf"):
-                    content = build_access_term_pdf(user_dict)
-                    _log_audit(conn, "EXPORT_ACCESS_TERM_PDF", f"cid#{cid_pk}", user_dict["nome"])
-                    self._send_binary(content, "application/pdf", f"Termo_Acesso_{safe_user}.pdf")
-                else:
-                    content = build_access_term_docx(user_dict)
-                    _log_audit(conn, "EXPORT_ACCESS_TERM_DOCX", f"cid#{cid_pk}", user_dict["nome"])
-                    self._send_binary(
-                        content,
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        f"Termo_Acesso_{safe_user}.docx",
-                    )
+                base_name = user_dict["nome_completo"] or user_dict["nome"] or "usuario"
+                safe_user = re.sub(r"[^A-Za-z0-9_-]", "_", base_name).strip("_") or "usuario"
+                content = build_access_term_pdf(user_dict)
+                _log_audit(conn, "EXPORT_ACCESS_TERM_PDF", f"cid#{cid_pk}", base_name)
+                self._send_binary(content, "application/pdf", f"Termo_Acesso_{safe_user}.pdf")
                 return
 
             if path == "/api/admin/release-tutorial":
@@ -3744,6 +3739,7 @@ class LSEEController:
                 nome = (body.get("nome") or "").strip()
                 if not nome:
                     raise ValueError("Nome é obrigatório.")
+                nome_completo = (body.get("nome_completo") or "").strip()
                 registration = (body.get("registration") or "").strip()
                 id_pessoa = (body.get("id_pessoa") or "").strip() or None
                 orientador_id_pessoa = (body.get("orientador_id_pessoa") or "").strip() or None
@@ -3789,16 +3785,17 @@ class LSEEController:
                 cur = conn.execute(
                     """
                     INSERT INTO controlid_users(
-                        id_pessoa, orientador_id_pessoa, nome, registration,
+                        id_pessoa, orientador_id_pessoa, nome, nome_completo, registration,
                         cpf, telefone, data_nascimento, email,
                         ativo, photo_blob, photo_updated_at,
                         sync_status, sync_action, sync_error, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, '', ?)
                     """,
                     (
                         id_pessoa,
                         orientador_id_pessoa,
                         nome,
+                        nome_completo,
                         registration,
                         cpf,
                         telefone,
@@ -4162,6 +4159,7 @@ class LSEEController:
                 nome = (body.get("nome") or "").strip()
                 if not nome:
                     raise ValueError("Nome é obrigatório.")
+                nome_completo = (body.get("nome_completo") or "").strip()
                 registration = (body.get("registration") or "").strip()
                 id_pessoa = (body.get("id_pessoa") or "").strip() or None
                 orientador_id_pessoa = (body.get("orientador_id_pessoa") or "").strip() or None
@@ -4224,7 +4222,7 @@ class LSEEController:
                 conn.execute(
                     """
                     UPDATE controlid_users
-                    SET id_pessoa = ?, orientador_id_pessoa = ?, nome = ?, registration = ?,
+                    SET id_pessoa = ?, orientador_id_pessoa = ?, nome = ?, nome_completo = ?, registration = ?,
                         cpf = ?, telefone = ?, data_nascimento = ?, email = ?,
                         ativo = ?, photo_blob = ?, photo_updated_at = ?,
                         sync_status = ?, sync_action = ?, sync_error = ?, updated_at = ?
@@ -4234,6 +4232,7 @@ class LSEEController:
                         id_pessoa,
                         orientador_id_pessoa,
                         nome,
+                        nome_completo,
                         registration,
                         cpf,
                         telefone,

@@ -396,6 +396,7 @@ SCHEMA_STATEMENTS = [
         orientador_id_pessoa VARCHAR(100),
         controlid_id BIGINT UNIQUE,
         nome VARCHAR(255) NOT NULL,
+        nome_completo VARCHAR(255) DEFAULT '',
         registration VARCHAR(100),
         cpf VARCHAR(32) DEFAULT '',
         telefone VARCHAR(50) DEFAULT '',
@@ -589,6 +590,7 @@ def ensure_schema_columns(conn: MySQLConnectionWrapper) -> None:
         conn.execute("ALTER TABLE admin_users ADD COLUMN permissions_json TEXT")
     for col_name, col_def in (
         ("orientador_id_pessoa", "VARCHAR(100)"),
+        ("nome_completo", "VARCHAR(255) DEFAULT ''"),
         ("cpf", "VARCHAR(32) DEFAULT ''"),
         ("telefone", "VARCHAR(50) DEFAULT ''"),
         ("data_nascimento", "VARCHAR(32) DEFAULT ''"),

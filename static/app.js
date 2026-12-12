@@ -4940,7 +4940,6 @@ async function renderControlId() {
                 <th>Foto</th>
                 <th>Nome</th>
                 <th>Matrícula</th>
-                <th>Contato / CPF</th>
                 <th>Vínculo Lab (People)</th>
                 <th>Orientador</th>
                 <th>Acesso</th>
@@ -4950,12 +4949,7 @@ async function renderControlId() {
               </tr>
             </thead>
             <tbody>
-              ${filtered.length === 0 ? `<tr><td colspan="10" class="muted">Nenhum usuário encontrado.</td></tr>` : filtered.map((u) => {
-                const contactParts = [];
-                if (u.cpf) contactParts.push(`CPF: ${esc(u.cpf)}`);
-                if (u.telefone) contactParts.push(esc(u.telefone));
-                if (u.email) contactParts.push(esc(u.email));
-                return `
+              ${filtered.length === 0 ? `<tr><td colspan="9" class="muted">Nenhum usuário encontrado.</td></tr>` : filtered.map((u) => `
                 <tr>
                   <td>
                     ${u.has_photo
@@ -4963,9 +4957,8 @@ async function renderControlId() {
                       : `<span class="muted" style="font-size:0.8rem;">Sem foto</span>`
                     }
                   </td>
-                  <td><strong>${esc(u.nome)}</strong>${u.data_nascimento ? `<div class="muted" style="font-size:0.75rem;">Nasc.: ${esc(u.data_nascimento)}</div>` : ""}</td>
+                  <td><strong>${esc(u.nome)}</strong>${u.nome_completo && u.nome_completo !== u.nome ? `<div class="muted" style="font-size:0.75rem;">${esc(u.nome_completo)}</div>` : ""}</td>
                   <td class="mono">${esc(u.registration || "—")}</td>
-                  <td style="font-size:0.8rem;">${contactParts.length ? contactParts.join("<br>") : `<span class="muted">—</span>`}</td>
                   <td>${u.id_pessoa ? `<span class="mono">${esc(u.id_pessoa)}</span>${u.pessoa_situacao ? ` <span class="muted">(${esc(u.pessoa_situacao)})</span>` : ""}` : `<span class="muted">Somente acesso</span>`}</td>
                   <td>${u.orientador_nome ? `${esc(u.orientador_nome)}${u.orientador_categoria ? ` <span class="muted" style="font-size:0.78rem;">(${esc(u.orientador_categoria)})</span>` : ""}` : `<span class="muted">—</span>`}</td>
                   <td>${u.ativo ? `<span class="badge badge-ok">Ativo</span>` : `<span class="badge badge-danger">Inativo</span>`}</td>
@@ -4977,13 +4970,11 @@ async function renderControlId() {
                   <td class="row-actions">
                     <button class="btn btn-sm btn-secondary js-edit-cid" data-id="${u.id}" type="button">Editar</button>
                     <button class="btn btn-sm btn-secondary js-term-pdf" data-id="${u.id}" type="button" title="Baixar Termo de Responsabilidade em PDF">PDF</button>
-                    <button class="btn btn-sm btn-secondary js-term-docx" data-id="${u.id}" type="button" title="Baixar Termo de Responsabilidade em Word (.docx)">Word</button>
                     <button class="btn btn-sm btn-secondary js-resync-cid" data-id="${u.id}" type="button" title="Forçar reenvio ao Control iD">Reenviar</button>
                     <button class="btn btn-sm btn-danger js-del-cid" data-id="${u.id}" type="button">${u.ativo ? "Desativar" : "Excluir"}</button>
                   </td>
                 </tr>
-              `;
-              }).join("")}
+              `).join("")}
             </tbody>
           </table>
         </div>
@@ -5043,24 +5034,10 @@ async function renderControlId() {
     btn.addEventListener("click", async () => {
       const id = Number(btn.dataset.id);
       const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
-      const safeName = (user?.nome || "usuario").replace(/[^A-Za-z0-9_-]+/g, "_");
+      const safeName = (user?.nome_completo || user?.nome || "usuario").replace(/[^A-Za-z0-9_-]+/g, "_");
       try {
         await apiDownload(`/api/admin/controlid/users/${id}/term.pdf`, null, `Termo_Acesso_${safeName}.pdf`);
         showToast("Termo em PDF gerado!");
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
-  el.querySelectorAll(".js-term-docx").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = Number(btn.dataset.id);
-      const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
-      const safeName = (user?.nome || "usuario").replace(/[^A-Za-z0-9_-]+/g, "_");
-      try {
-        await apiDownload(`/api/admin/controlid/users/${id}/term.docx`, null, `Termo_Acesso_${safeName}.docx`);
-        showToast("Termo em Word (.docx) gerado!");
       } catch (err) {
         showToast(err.message, true);
       }
@@ -5164,9 +5141,13 @@ function openControlIdUserModal(user) {
   openModal(isEdit ? `Editar Acesso — ${user.nome}` : "Novo Usuário de Acesso (Control iD)", `
     <form id="cid-user-form">
       <div class="form-grid">
-        <div class="form-field" style="grid-column:1 / -1;">
-          <label for="cid-nome">Nome completo *</label>
-          <input id="cid-nome" class="input" type="text" required value="${esc(user?.nome || "")}" />
+        <div class="form-field">
+          <label for="cid-nome">Nome no Control iD *</label>
+          <input id="cid-nome" class="input" type="text" required value="${esc(user?.nome || "")}" placeholder="Ex: Caio Vinicius" />
+        </div>
+        <div class="form-field">
+          <label for="cid-nome-completo">Nome completo (para o Termo — não vai ao Control iD)</label>
+          <input id="cid-nome-completo" class="input" type="text" value="${esc(user?.nome_completo || "")}" placeholder="Nome completo oficial" />
         </div>
         <div class="form-field">
           <label for="cid-registration">Matrícula / Registro</label>
@@ -5346,6 +5327,7 @@ function openControlIdUserModal(user) {
     e.preventDefault();
     const payload = {
       nome: nomeInput.value.trim(),
+      nome_completo: document.getElementById("cid-nome-completo").value.trim(),
       registration: document.getElementById("cid-registration").value.trim(),
       cpf: document.getElementById("cid-cpf").value.trim(),
       telefone: document.getElementById("cid-telefone").value.trim(),
