@@ -4890,6 +4890,7 @@ async function renderControlId() {
   const filtered = data.items || [];
   state.caches.controlidUsers = filtered;
   state.caches.controlidPeople = data.people || [];
+  state.caches.controlidAdvisors = data.advisors || [];
   const total = Number(data.total || 0);
   const page = Number(data.page || 1);
   const pageSize = Number(data.page_size || 50);
@@ -4920,7 +4921,7 @@ async function renderControlId() {
       </div>
       <div class="card-body">
         <div class="toolbar">
-          <input id="cid-search" class="input" type="search" placeholder="Buscar por nome, matrícula ou ID_Pessoa..." value="${esc(f.search)}" />
+          <input id="cid-search" class="input" type="search" placeholder="Buscar por nome, matrícula, CPF, e-mail, orientador..." value="${esc(f.search)}" />
           <select id="cid-status" class="select">
             <option value="">Todos os Status</option>
             <option value="ACTIVE" ${f.status === "ACTIVE" ? "selected" : ""}>Ativos</option>
@@ -4939,7 +4940,9 @@ async function renderControlId() {
                 <th>Foto</th>
                 <th>Nome</th>
                 <th>Matrícula</th>
+                <th>Contato / CPF</th>
                 <th>Vínculo Lab (People)</th>
+                <th>Orientador</th>
                 <th>Acesso</th>
                 <th>ID Control iD</th>
                 <th>Sincronização</th>
@@ -4947,7 +4950,12 @@ async function renderControlId() {
               </tr>
             </thead>
             <tbody>
-              ${filtered.length === 0 ? `<tr><td colspan="8" class="muted">Nenhum usuário encontrado.</td></tr>` : filtered.map((u) => `
+              ${filtered.length === 0 ? `<tr><td colspan="10" class="muted">Nenhum usuário encontrado.</td></tr>` : filtered.map((u) => {
+                const contactParts = [];
+                if (u.cpf) contactParts.push(`CPF: ${esc(u.cpf)}`);
+                if (u.telefone) contactParts.push(esc(u.telefone));
+                if (u.email) contactParts.push(esc(u.email));
+                return `
                 <tr>
                   <td>
                     ${u.has_photo
@@ -4955,9 +4963,11 @@ async function renderControlId() {
                       : `<span class="muted" style="font-size:0.8rem;">Sem foto</span>`
                     }
                   </td>
-                  <td><strong>${esc(u.nome)}</strong></td>
+                  <td><strong>${esc(u.nome)}</strong>${u.data_nascimento ? `<div class="muted" style="font-size:0.75rem;">Nasc.: ${esc(u.data_nascimento)}</div>` : ""}</td>
                   <td class="mono">${esc(u.registration || "—")}</td>
+                  <td style="font-size:0.8rem;">${contactParts.length ? contactParts.join("<br>") : `<span class="muted">—</span>`}</td>
                   <td>${u.id_pessoa ? `<span class="mono">${esc(u.id_pessoa)}</span>${u.pessoa_situacao ? ` <span class="muted">(${esc(u.pessoa_situacao)})</span>` : ""}` : `<span class="muted">Somente acesso</span>`}</td>
+                  <td>${u.orientador_nome ? `${esc(u.orientador_nome)}${u.orientador_categoria ? ` <span class="muted" style="font-size:0.78rem;">(${esc(u.orientador_categoria)})</span>` : ""}` : `<span class="muted">—</span>`}</td>
                   <td>${u.ativo ? `<span class="badge badge-ok">Ativo</span>` : `<span class="badge badge-danger">Inativo</span>`}</td>
                   <td class="mono">${u.controlid_id != null ? esc(String(u.controlid_id)) : "—"}</td>
                   <td>
@@ -4970,7 +4980,8 @@ async function renderControlId() {
                     <button class="btn btn-sm btn-danger js-del-cid" data-id="${u.id}" type="button">${u.ativo ? "Desativar" : "Excluir"}</button>
                   </td>
                 </tr>
-              `).join("")}
+              `;
+              }).join("")}
             </tbody>
           </table>
         </div>
@@ -5083,6 +5094,7 @@ async function renderControlId() {
 function openControlIdUserModal(user) {
   const isEdit = !!user;
   const people = state.caches.controlidPeople || [];
+  const advisors = state.caches.controlidAdvisors || [];
   let pendingPhotoB64 = "";
   let removePhoto = false;
 
@@ -5098,6 +5110,22 @@ function openControlIdUserModal(user) {
           <input id="cid-registration" class="input" type="text" value="${esc(user?.registration || "")}" placeholder="Ex: 12345678" />
         </div>
         <div class="form-field">
+          <label for="cid-cpf">CPF</label>
+          <input id="cid-cpf" class="input mono" type="text" value="${esc(user?.cpf || "")}" placeholder="000.000.000-00" />
+        </div>
+        <div class="form-field">
+          <label for="cid-telefone">Telefone</label>
+          <input id="cid-telefone" class="input" type="text" value="${esc(user?.telefone || "")}" placeholder="(16) 99999-9999" />
+        </div>
+        <div class="form-field">
+          <label for="cid-nascimento">Data de Nascimento</label>
+          <input id="cid-nascimento" class="input" type="date" value="${esc(user?.data_nascimento || "")}" />
+        </div>
+        <div class="form-field" style="grid-column:1 / -1;">
+          <label for="cid-email">E-mail</label>
+          <input id="cid-email" class="input" type="email" value="${esc(user?.email || "")}" placeholder="nome@usp.br" />
+        </div>
+        <div class="form-field">
           <label for="cid-id-pessoa">Vincular à Pessoa do Lab (opcional)</label>
           <select id="cid-id-pessoa" class="select">
             <option value="">Sem vínculo (somente acesso)</option>
@@ -5105,10 +5133,17 @@ function openControlIdUserModal(user) {
           </select>
         </div>
         <div class="form-field">
+          <label for="cid-orientador">Orientador (opcional — Pós-Doc ou Docente)</label>
+          <select id="cid-orientador" class="select">
+            <option value="">Sem orientador</option>
+            ${advisors.map((a) => `<option value="${esc(a.id_pessoa)}" ${user?.orientador_id_pessoa === a.id_pessoa ? "selected" : ""}>${esc(a.nome)} (${esc(a.categoria)})</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-field">
           <label for="cid-ativo">Situação do Acesso</label>
           <select id="cid-ativo" class="select">
             <option value="1" ${user?.ativo !== false ? "selected" : ""}>Ativo (liberado no Control iD)</option>
-            <option value="0" ${user?.ativo === false ? "selected" : ""}>Inativo (remover/bloquear no Control iD)</option>
+            <option value="0" ${user?.ativo === false ? "selected" : ""}>Inativo (bloquear no Control iD)</option>
           </select>
         </div>
         <div class="form-field">
@@ -5173,7 +5208,12 @@ function openControlIdUserModal(user) {
     const payload = {
       nome: nomeInput.value.trim(),
       registration: document.getElementById("cid-registration").value.trim(),
+      cpf: document.getElementById("cid-cpf").value.trim(),
+      telefone: document.getElementById("cid-telefone").value.trim(),
+      data_nascimento: document.getElementById("cid-nascimento").value.trim(),
+      email: document.getElementById("cid-email").value.trim(),
       id_pessoa: pessoaSelect.value || "",
+      orientador_id_pessoa: document.getElementById("cid-orientador").value || "",
       ativo: document.getElementById("cid-ativo").value === "1",
     };
     if (pendingPhotoB64) payload.photo_base64 = pendingPhotoB64;

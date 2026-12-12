@@ -13,6 +13,7 @@ import secrets
 import threading
 import time
 import traceback
+import unicodedata
 import webbrowser
 from datetime import date, datetime, timedelta, timezone
 from http import HTTPStatus
@@ -2161,6 +2162,18 @@ def _sync_person_to_controlid(
             )
 
 
+def _is_advisor_category(categoria: str, priority_group: Optional[int] = None) -> bool:
+    """Verifica se a categoria é elegível como orientador (mínimo Pós-Doc ou Docente)."""
+    norm = unicodedata.normalize("NFKD", str(categoria or ""))
+    ascii_cat = "".join(ch for ch in norm if not unicodedata.combining(ch)).lower()
+    compact = re.sub(r"[^a-z]", "", ascii_cat)
+    if any(tok in compact for tok in ("docente", "professor", "posdoc", "pesquisador")):
+        return True
+    if priority_group is not None and int(priority_group) <= 1:
+        return True
+    return False
+
+
 def _get_controlid_payload(
     conn: Any,
     page: int = 1,
@@ -2180,9 +2193,14 @@ def _get_controlid_payload(
     if q:
         like_q = f"%{q}%"
         where_clauses.append(
-            "(cu.nome LIKE ? OR COALESCE(cu.registration, '') LIKE ? OR COALESCE(cu.id_pessoa, '') LIKE ?)"
+            "("
+            "cu.nome LIKE ? OR COALESCE(cu.registration, '') LIKE ? "
+            "OR COALESCE(cu.id_pessoa, '') LIKE ? OR COALESCE(cu.cpf, '') LIKE ? "
+            "OR COALESCE(cu.email, '') LIKE ? OR COALESCE(cu.telefone, '') LIKE ? "
+            "OR COALESCE(o.nome, '') LIKE ?"
+            ")"
         )
-        params.extend([like_q, like_q, like_q])
+        params.extend([like_q, like_q, like_q, like_q, like_q, like_q, like_q])
     st = (status or "").strip().upper()
     if st == "ACTIVE":
         where_clauses.append("cu.ativo = 1")
@@ -2195,7 +2213,12 @@ def _get_controlid_payload(
 
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
     total_row = conn.execute(
-        f"SELECT COUNT(*) AS cnt FROM controlid_users cu {where_sql}",
+        f"""
+        SELECT COUNT(*) AS cnt
+        FROM controlid_users cu
+        LEFT JOIN people o ON o.id_pessoa = cu.orientador_id_pessoa
+        {where_sql}
+        """,
         params,
     ).fetchone()
     total = int(total_row["cnt"]) if total_row else 0
@@ -2208,9 +2231,16 @@ def _get_controlid_payload(
         SELECT
             cu.id,
             cu.id_pessoa,
+            COALESCE(cu.orientador_id_pessoa, '') AS orientador_id_pessoa,
+            COALESCE(o.nome, '') AS orientador_nome,
+            COALESCE(o.categoria, '') AS orientador_categoria,
             cu.controlid_id,
             cu.nome,
             cu.registration,
+            COALESCE(cu.cpf, '') AS cpf,
+            COALESCE(cu.telefone, '') AS telefone,
+            COALESCE(cu.data_nascimento, '') AS data_nascimento,
+            COALESCE(cu.email, '') AS email,
             cu.ativo,
             (cu.photo_blob IS NOT NULL AND OCTET_LENGTH(cu.photo_blob) > 0) AS has_photo,
             cu.photo_updated_at,
@@ -2223,6 +2253,7 @@ def _get_controlid_payload(
             COALESCE(p.categoria, '') AS pessoa_categoria
         FROM controlid_users cu
         LEFT JOIN people p ON p.id_pessoa = cu.id_pessoa
+        LEFT JOIN people o ON o.id_pessoa = cu.orientador_id_pessoa
         {where_sql}
         ORDER BY cu.ativo DESC, cu.nome ASC, cu.id ASC
         LIMIT ? OFFSET ?
@@ -2261,11 +2292,21 @@ def _get_controlid_payload(
             worker_online = False
     sync_state["worker_online"] = worker_online
 
+    cat_prio = {
+        str(c["name"]): c["priority_group"]
+        for c in conn.execute("SELECT name, priority_group FROM categories").fetchall()
+    }
     people = [
         dict(p)
         for p in conn.execute(
             "SELECT id_pessoa, nome, situacao, categoria FROM people ORDER BY nome ASC"
         ).fetchall()
+    ]
+    advisors = [
+        p
+        for p in people
+        if p.get("situacao") == "Ativo"
+        and _is_advisor_category(p.get("categoria") or "", cat_prio.get(p.get("categoria") or ""))
     ]
     return {
         "items": items,
@@ -2275,6 +2316,7 @@ def _get_controlid_payload(
         "total_pages": total_pages,
         "sync_state": sync_state,
         "people": people,
+        "advisors": advisors,
     }
 
 
@@ -3669,6 +3711,11 @@ class LSEEController:
                     raise ValueError("Nome é obrigatório.")
                 registration = (body.get("registration") or "").strip()
                 id_pessoa = (body.get("id_pessoa") or "").strip() or None
+                orientador_id_pessoa = (body.get("orientador_id_pessoa") or "").strip() or None
+                cpf = (body.get("cpf") or "").strip()
+                telefone = (body.get("telefone") or "").strip()
+                data_nascimento = (body.get("data_nascimento") or "").strip()
+                email = (body.get("email") or "").strip()
                 ativo = bool(body.get("ativo", True))
                 if id_pessoa:
                     person = conn.execute(
@@ -3683,6 +3730,20 @@ class LSEEController:
                     ).fetchone()
                     if existing_link:
                         raise ValueError("Esta pessoa já possui um cadastro no Control iD.")
+                if orientador_id_pessoa:
+                    adv = conn.execute(
+                        """
+                        SELECT p.id_pessoa, p.categoria, c.priority_group
+                        FROM people p
+                        LEFT JOIN categories c ON c.name = p.categoria
+                        WHERE p.id_pessoa = ?
+                        """,
+                        (orientador_id_pessoa,),
+                    ).fetchone()
+                    if not adv:
+                        raise ValueError("Orientador selecionado não encontrado na tabela de pessoas.")
+                    if not _is_advisor_category(adv["categoria"], adv["priority_group"]):
+                        raise ValueError("O orientador deve ter categoria mínima de Pós-Doc ou Docente.")
                 photo_blob = None
                 photo_updated_at = ""
                 if body.get("photo_base64"):
@@ -3693,14 +3754,21 @@ class LSEEController:
                 cur = conn.execute(
                     """
                     INSERT INTO controlid_users(
-                        id_pessoa, nome, registration, ativo, photo_blob, photo_updated_at,
+                        id_pessoa, orientador_id_pessoa, nome, registration,
+                        cpf, telefone, data_nascimento, email,
+                        ativo, photo_blob, photo_updated_at,
                         sync_status, sync_action, sync_error, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?, '', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, '', ?)
                     """,
                     (
                         id_pessoa,
+                        orientador_id_pessoa,
                         nome,
                         registration,
+                        cpf,
+                        telefone,
+                        data_nascimento,
+                        email,
                         1 if ativo else 0,
                         photo_blob,
                         photo_updated_at,
@@ -4047,7 +4115,11 @@ class LSEEController:
             if path.startswith("/api/admin/controlid/users/"):
                 cid_pk = int(path.split("/")[5])
                 existing = conn.execute(
-                    "SELECT id, photo_blob, photo_updated_at FROM controlid_users WHERE id = ?",
+                    """
+                    SELECT id, nome, registration, ativo, sync_status, sync_action, sync_error,
+                           photo_blob, photo_updated_at
+                    FROM controlid_users WHERE id = ?
+                    """,
                     (cid_pk,),
                 ).fetchone()
                 if not existing:
@@ -4057,6 +4129,11 @@ class LSEEController:
                     raise ValueError("Nome é obrigatório.")
                 registration = (body.get("registration") or "").strip()
                 id_pessoa = (body.get("id_pessoa") or "").strip() or None
+                orientador_id_pessoa = (body.get("orientador_id_pessoa") or "").strip() or None
+                cpf = (body.get("cpf") or "").strip()
+                telefone = (body.get("telefone") or "").strip()
+                data_nascimento = (body.get("data_nascimento") or "").strip()
+                email = (body.get("email") or "").strip()
                 ativo = bool(body.get("ativo", True))
                 if id_pessoa:
                     person = conn.execute(
@@ -4071,34 +4148,68 @@ class LSEEController:
                     ).fetchone()
                     if other:
                         raise ValueError("Esta pessoa já está vinculada a outro usuário do Control iD.")
+                if orientador_id_pessoa:
+                    adv = conn.execute(
+                        """
+                        SELECT p.id_pessoa, p.categoria, c.priority_group
+                        FROM people p
+                        LEFT JOIN categories c ON c.name = p.categoria
+                        WHERE p.id_pessoa = ?
+                        """,
+                        (orientador_id_pessoa,),
+                    ).fetchone()
+                    if not adv:
+                        raise ValueError("Orientador selecionado não encontrado na tabela de pessoas.")
+                    if not _is_advisor_category(adv["categoria"], adv["priority_group"]):
+                        raise ValueError("O orientador deve ter categoria mínima de Pós-Doc ou Docente.")
 
                 now = _now_iso()
                 photo_blob = existing["photo_blob"]
                 photo_updated_at = existing["photo_updated_at"] or ""
+                photo_changed = False
                 if body.get("remove_photo"):
                     photo_blob = None
                     photo_updated_at = ""
+                    photo_changed = True
                 elif body.get("photo_base64"):
                     photo_blob = _decode_controlid_photo(str(body.get("photo_base64")))
                     photo_updated_at = now
+                    photo_changed = True
 
-                sync_action = "UPSERT"
+                device_fields_changed = (
+                    nome != (existing["nome"] or "")
+                    or registration != (existing["registration"] or "")
+                    or (1 if ativo else 0) != int(existing["ativo"] or 0)
+                    or photo_changed
+                )
+                new_sync_status = "PENDING" if device_fields_changed else existing["sync_status"]
+                new_sync_action = "UPSERT" if device_fields_changed else existing["sync_action"]
+                new_sync_error = "" if device_fields_changed else (existing["sync_error"] or "")
+
                 conn.execute(
                     """
                     UPDATE controlid_users
-                    SET id_pessoa = ?, nome = ?, registration = ?, ativo = ?,
-                        photo_blob = ?, photo_updated_at = ?,
-                        sync_status = 'PENDING', sync_action = ?, sync_error = '', updated_at = ?
+                    SET id_pessoa = ?, orientador_id_pessoa = ?, nome = ?, registration = ?,
+                        cpf = ?, telefone = ?, data_nascimento = ?, email = ?,
+                        ativo = ?, photo_blob = ?, photo_updated_at = ?,
+                        sync_status = ?, sync_action = ?, sync_error = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
                         id_pessoa,
+                        orientador_id_pessoa,
                         nome,
                         registration,
+                        cpf,
+                        telefone,
+                        data_nascimento,
+                        email,
                         1 if ativo else 0,
                         photo_blob,
                         photo_updated_at,
-                        sync_action,
+                        new_sync_status,
+                        new_sync_action,
+                        new_sync_error,
                         now,
                         cid_pk,
                     ),

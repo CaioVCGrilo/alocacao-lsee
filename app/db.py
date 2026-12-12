@@ -393,9 +393,14 @@ SCHEMA_STATEMENTS = [
     CREATE TABLE IF NOT EXISTS controlid_users (
         id INT AUTO_INCREMENT PRIMARY KEY,
         id_pessoa VARCHAR(100) UNIQUE,
+        orientador_id_pessoa VARCHAR(100),
         controlid_id BIGINT UNIQUE,
         nome VARCHAR(255) NOT NULL,
         registration VARCHAR(100),
+        cpf VARCHAR(32) DEFAULT '',
+        telefone VARCHAR(50) DEFAULT '',
+        data_nascimento VARCHAR(32) DEFAULT '',
+        email VARCHAR(255) DEFAULT '',
         ativo TINYINT NOT NULL DEFAULT 1,
         photo_blob MEDIUMBLOB,
         photo_updated_at VARCHAR(100),
@@ -405,7 +410,8 @@ SCHEMA_STATEMENTS = [
         last_synced_at VARCHAR(100),
         updated_at VARCHAR(100) NOT NULL,
         INDEX idx_controlid_sync_status (sync_status),
-        INDEX idx_controlid_id_pessoa (id_pessoa)
+        INDEX idx_controlid_id_pessoa (id_pessoa),
+        INDEX idx_controlid_orientador (orientador_id_pessoa)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     """,
     """
@@ -581,6 +587,17 @@ def ensure_schema_columns(conn: MySQLConnectionWrapper) -> None:
         conn.execute("SELECT permissions_json FROM admin_users LIMIT 1").fetchone()
     except Exception:
         conn.execute("ALTER TABLE admin_users ADD COLUMN permissions_json TEXT")
+    for col_name, col_def in (
+        ("orientador_id_pessoa", "VARCHAR(100)"),
+        ("cpf", "VARCHAR(32) DEFAULT ''"),
+        ("telefone", "VARCHAR(50) DEFAULT ''"),
+        ("data_nascimento", "VARCHAR(32) DEFAULT ''"),
+        ("email", "VARCHAR(255) DEFAULT ''"),
+    ):
+        try:
+            conn.execute(f"SELECT {col_name} FROM controlid_users LIMIT 1").fetchone()
+        except Exception:
+            conn.execute(f"ALTER TABLE controlid_users ADD COLUMN {col_name} {col_def}")
 
 
 def init_schema(conn: Optional[MySQLConnectionWrapper] = None) -> None:
