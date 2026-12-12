@@ -2233,7 +2233,17 @@ def _get_controlid_payload(
             cu.id,
             cu.id_pessoa,
             COALESCE(cu.orientador_id_pessoa, '') AS orientador_id_pessoa,
-            COALESCE(o.nome, '') AS orientador_nome,
+            COALESCE(
+                (
+                    SELECT NULLIF(TRIM(ocu.nome_completo), '')
+                    FROM controlid_users ocu
+                    WHERE ocu.id_pessoa = cu.orientador_id_pessoa
+                    ORDER BY ocu.id ASC
+                    LIMIT 1
+                ),
+                o.nome,
+                ''
+            ) AS orientador_nome,
             COALESCE(o.categoria, '') AS orientador_categoria,
             cu.controlid_id,
             cu.nome,
@@ -3156,7 +3166,17 @@ class LSEEController:
                            COALESCE(cu.telefone, '') AS telefone,
                            COALESCE(cu.data_nascimento, '') AS data_nascimento,
                            COALESCE(cu.email, '') AS email,
-                           COALESCE(o.nome, '') AS orientador_nome
+                           COALESCE(
+                               (
+                                   SELECT NULLIF(TRIM(ocu.nome_completo), '')
+                                   FROM controlid_users ocu
+                                   WHERE ocu.id_pessoa = cu.orientador_id_pessoa
+                                   ORDER BY ocu.id ASC
+                                   LIMIT 1
+                               ),
+                               o.nome,
+                               ''
+                           ) AS orientador_nome
                     FROM controlid_users cu
                     LEFT JOIN people o ON o.id_pessoa = cu.orientador_id_pessoa
                     WHERE cu.id = ?
