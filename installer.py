@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tkinter as tk
 import winreg
 from pathlib import Path
@@ -55,7 +56,7 @@ def install_app(autostart: bool = True) -> Path:
     dest_exe = install_dir / EXE_NAME
     dest_uninstaller = install_dir / UNINSTALL_EXE
 
-    # Encerra instância em execução se existir
+    # Encerra instância em execução se existir e aguarda liberação do arquivo
     subprocess.run(
         ["taskkill", "/F", "/IM", EXE_NAME],
         stdout=subprocess.DEVNULL,
@@ -63,7 +64,18 @@ def install_app(autostart: bool = True) -> Path:
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
-    shutil.copy2(src_exe, dest_exe)
+    last_err = None
+    for _ in range(8):
+        try:
+            shutil.copy2(src_exe, dest_exe)
+            last_err = None
+            break
+        except PermissionError as exc:
+            last_err = exc
+            time.sleep(0.35)
+    if last_err is not None:
+        raise last_err
+
     if getattr(sys, "frozen", False) and Path(sys.executable).resolve() != dest_uninstaller.resolve():
         shutil.copy2(sys.executable, dest_uninstaller)
 
@@ -184,9 +196,15 @@ class InstallerUI:
         body = tk.Frame(root, bg="#F3F6FA", padx=20, pady=16)
         body.pack(fill=tk.BOTH, expand=True)
 
+        self.is_update = (get_install_dir() / EXE_NAME).exists() or get_install_dir().exists()
+        info_text = (
+            f"Instalação existente encontrada em:\n{get_install_dir()}\n\nO aplicativo será atualizado mantendo suas configurações."
+            if self.is_update
+            else f"O aplicativo será instalado em:\n{get_install_dir()}"
+        )
         tk.Label(
             body,
-            text="O aplicativo será instalado em:\n" + str(get_install_dir()),
+            text=info_text,
             bg="#F3F6FA",
             fg="#0F172A",
             font=("Segoe UI", 9),
@@ -203,7 +221,7 @@ class InstallerUI:
         ).pack(anchor=tk.W, pady=4)
         ttk.Checkbutton(
             body,
-            text="Abrir o aplicativo ao concluir a instalação",
+            text="Abrir o aplicativo ao concluir",
             variable=self.launch_var,
         ).pack(anchor=tk.W, pady=4)
 
@@ -224,7 +242,7 @@ class InstallerUI:
         self.btn_cancel.pack(side=tk.RIGHT, padx=(8, 0))
         self.btn_install = tk.Button(
             btn_row,
-            text="Instalar Agora",
+            text="Atualizar Agora" if self.is_update else "Instalar Agora",
             command=self._on_install,
             bg="#1D4ED8",
             fg="#FFFFFF",
@@ -235,14 +253,18 @@ class InstallerUI:
             cursor="hand2",
         )
         self.btn_install.pack(side=tk.RIGHT)
-        if get_install_dir().exists():
+        if self.is_update:
             ttk.Button(btn_row, text="Desinstalar", command=self._on_uninstall).pack(side=tk.LEFT)
 
     def _on_install(self) -> None:
         import threading
 
         self.btn_install.config(state=tk.DISABLED)
-        self.status_lbl.config(text="Instalando em Arquivos de Programas, aguarde...")
+        self.status_lbl.config(
+            text="Atualizando em Arquivos de Programas, aguarde..."
+            if self.is_update
+            else "Instalando em Arquivos de Programas, aguarde..."
+        )
         autostart = self.autostart_var.get()
         launch = self.launch_var.get()
 
@@ -256,10 +278,14 @@ class InstallerUI:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_install_ok(self, dest_exe: Path, launch: bool) -> None:
-        self.status_lbl.config(text="Instalação concluída!")
+        self.status_lbl.config(text="Atualização concluída!" if self.is_update else "Instalação concluída!")
         messagebox.showinfo(
-            "Instalação Concluída",
-            f"{DISPLAY_NAME} instalado com sucesso em:\n{dest_exe.parent}",
+            "Atualização Concluída" if self.is_update else "Instalação Concluída",
+            (
+                f"{DISPLAY_NAME} atualizado com sucesso em:\n{dest_exe.parent}\n\nSuas configurações foram preservadas."
+                if self.is_update
+                else f"{DISPLAY_NAME} instalado com sucesso em:\n{dest_exe.parent}"
+            ),
         )
         if launch:
             subprocess.Popen([str(dest_exe)], cwd=str(dest_exe.parent))
