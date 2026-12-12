@@ -4976,6 +4976,8 @@ async function renderControlId() {
                   </td>
                   <td class="row-actions">
                     <button class="btn btn-sm btn-secondary js-edit-cid" data-id="${u.id}" type="button">Editar</button>
+                    <button class="btn btn-sm btn-secondary js-term-pdf" data-id="${u.id}" type="button" title="Baixar Termo de Responsabilidade em PDF">PDF</button>
+                    <button class="btn btn-sm btn-secondary js-term-docx" data-id="${u.id}" type="button" title="Baixar Termo de Responsabilidade em Word (.docx)">Word</button>
                     <button class="btn btn-sm btn-secondary js-resync-cid" data-id="${u.id}" type="button" title="Forçar reenvio ao Control iD">Reenviar</button>
                     <button class="btn btn-sm btn-danger js-del-cid" data-id="${u.id}" type="button">${u.ativo ? "Desativar" : "Excluir"}</button>
                   </td>
@@ -5034,6 +5036,34 @@ async function renderControlId() {
       const id = Number(btn.dataset.id);
       const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
       if (user) openControlIdUserModal(user);
+    });
+  });
+
+  el.querySelectorAll(".js-term-pdf").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.id);
+      const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
+      const safeName = (user?.nome || "usuario").replace(/[^A-Za-z0-9_-]+/g, "_");
+      try {
+        await apiDownload(`/api/admin/controlid/users/${id}/term.pdf`, null, `Termo_Acesso_${safeName}.pdf`);
+        showToast("Termo em PDF gerado!");
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  el.querySelectorAll(".js-term-docx").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = Number(btn.dataset.id);
+      const user = (state.caches.controlidUsers || []).find((x) => x.id === id);
+      const safeName = (user?.nome || "usuario").replace(/[^A-Za-z0-9_-]+/g, "_");
+      try {
+        await apiDownload(`/api/admin/controlid/users/${id}/term.docx`, null, `Termo_Acesso_${safeName}.docx`);
+        showToast("Termo em Word (.docx) gerado!");
+      } catch (err) {
+        showToast(err.message, true);
+      }
     });
   });
 

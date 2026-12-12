@@ -23,6 +23,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from flask import Flask, Response, request
 
+from .access_term_doc import build_access_term_docx, build_access_term_pdf
 from .auth import (
     authenticate_admin_user,
     create_session_token,
@@ -3141,6 +3142,40 @@ class LSEEController:
                 secure = request.is_secure or is_secure_cookie_env()
                 self._apply_security_headers(resp, secure)
                 self._response = resp
+                return
+
+            if path.startswith("/api/admin/controlid/users/") and (path.endswith("/term.pdf") or path.endswith("/term.docx")):
+                cid_pk = int(path.split("/")[5])
+                row = conn.execute(
+                    """
+                    SELECT cu.id, cu.nome, cu.registration,
+                           COALESCE(cu.cpf, '') AS cpf,
+                           COALESCE(cu.telefone, '') AS telefone,
+                           COALESCE(cu.data_nascimento, '') AS data_nascimento,
+                           COALESCE(cu.email, '') AS email,
+                           COALESCE(o.nome, '') AS orientador_nome
+                    FROM controlid_users cu
+                    LEFT JOIN people o ON o.id_pessoa = cu.orientador_id_pessoa
+                    WHERE cu.id = ?
+                    """,
+                    (cid_pk,),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Usuário Control iD não encontrado.")
+                user_dict = dict(row)
+                safe_user = re.sub(r"[^A-Za-z0-9_-]", "_", user_dict["nome"] or "usuario").strip("_") or "usuario"
+                if path.endswith("/term.pdf"):
+                    content = build_access_term_pdf(user_dict)
+                    _log_audit(conn, "EXPORT_ACCESS_TERM_PDF", f"cid#{cid_pk}", user_dict["nome"])
+                    self._send_binary(content, "application/pdf", f"Termo_Acesso_{safe_user}.pdf")
+                else:
+                    content = build_access_term_docx(user_dict)
+                    _log_audit(conn, "EXPORT_ACCESS_TERM_DOCX", f"cid#{cid_pk}", user_dict["nome"])
+                    self._send_binary(
+                        content,
+                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        f"Termo_Acesso_{safe_user}.docx",
+                    )
                 return
 
             if path == "/api/admin/release-tutorial":
