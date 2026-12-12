@@ -3732,6 +3732,27 @@ class LSEEController:
                 self._send_json({"ok": True})
                 return
 
+            if path.startswith("/api/admin/controlid/users/") and path.endswith("/dismiss-error"):
+                cid_pk = int(path.split("/")[5])
+                row = conn.execute(
+                    "SELECT id, sync_status FROM controlid_users WHERE id = ?",
+                    (cid_pk,),
+                ).fetchone()
+                if not row:
+                    raise LookupError("Usuário Control iD não encontrado.")
+                new_status = "SYNCED" if row["sync_status"] == "ERROR" else row["sync_status"]
+                conn.execute(
+                    "UPDATE controlid_users SET sync_status = ?, sync_error = '' WHERE id = ?",
+                    (new_status, cid_pk),
+                )
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/admin/controlid/dismiss-error":
+                conn.execute("UPDATE controlid_sync_state SET last_error = '' WHERE id = 1")
+                self._send_json({"ok": True})
+                return
+
             self._send_json({"error": "Rota POST administrativa não encontrada."}, status=HTTPStatus.NOT_FOUND)
 
     def _route_admin_put(self, path: str, body: Dict[str, Any]) -> None:

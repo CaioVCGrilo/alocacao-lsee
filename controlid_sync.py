@@ -140,12 +140,18 @@ class ControlIDClient:
             },
         )
 
-    def set_user_image(self, controlid_id: int, image_bytes: bytes, retry_auth: bool = True) -> None:
+    def set_user_image(
+        self,
+        controlid_id: int,
+        image_bytes: bytes,
+        match: int = 1,
+        retry_auth: bool = True,
+    ) -> None:
         session = self._ensure_session()
         ts = int(time.time())
         path = (
             f"/user_set_image.fcgi?user_id={int(controlid_id)}"
-            f"&timestamp={ts}&match=1&session={urllib.parse.quote(session)}"
+            f"&timestamp={ts}&match={int(match)}&session={urllib.parse.quote(session)}"
         )
         try:
             raw = self._raw_request(path, data=image_bytes, content_type="application/octet-stream")
@@ -156,7 +162,7 @@ class ControlIDClient:
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and retry_auth:
                 self.session = None
-                self.set_user_image(controlid_id, image_bytes, retry_auth=False)
+                self.set_user_image(controlid_id, image_bytes, match=match, retry_auth=False)
                 return
             err_body = exc.read().decode("utf-8", errors="ignore")
             raise RuntimeError(f"HTTP {exc.code} em user_set_image.fcgi: {err_body}") from exc
@@ -296,10 +302,17 @@ def _push_pending_to_device(
                 conn.commit()
                 log.info("Removido do Control iD: %s (cid=%s)", nome, cid)
             else:
+                is_existing = cid is not None
                 if cid is None:
                     new_cid = client.create_user(nome, reg)
                     cid = new_cid
                     ignore_until[int(cid)] = time.monotonic() + 15.0
+                    # Persiste controlid_id imediatamente para não perder o vínculo se a foto falhar
+                    conn.execute(
+                        "UPDATE controlid_users SET controlid_id = ? WHERE id = ?",
+                        (int(cid), uid),
+                    )
+                    conn.commit()
                 else:
                     ignore_until[int(cid)] = time.monotonic() + 15.0
                     try:
@@ -307,9 +320,14 @@ def _push_pending_to_device(
                     except RuntimeError:
                         cid = client.create_user(nome, reg)
                         ignore_until[int(cid)] = time.monotonic() + 15.0
+                        conn.execute(
+                            "UPDATE controlid_users SET controlid_id = ? WHERE id = ?",
+                            (int(cid), uid),
+                        )
+                        conn.commit()
 
                 if row["photo_blob"]:
-                    client.set_user_image(int(cid), bytes(row["photo_blob"]))
+                    client.set_user_image(int(cid), bytes(row["photo_blob"]), match=0 if is_existing else 1)
 
                 conn.execute(
                     """

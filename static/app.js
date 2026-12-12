@@ -4869,7 +4869,7 @@ function renderControlIdSyncBadge(item) {
     return `<span class="badge badge-ok">Sincronizado</span>`;
   }
   if (item.sync_status === "ERROR") {
-    return `<span class="badge badge-danger" title="${esc(item.sync_error || "Erro na sincronização")}">Erro</span>`;
+    return `<button class="badge badge-danger js-dismiss-cid-err" data-id="${item.id}" type="button" style="border:none;cursor:pointer;" title="Clique para descartar este erro">Erro ×</button>`;
   }
   const label = item.sync_action === "DELETE" ? "Pendente (Remover)" : "Pendente";
   return `<span class="badge badge-warn">${label}</span>`;
@@ -4910,7 +4910,7 @@ async function renderControlId() {
           <p class="muted" style="margin:4px 0 0; font-size:0.85rem;">
             ${workerBadge}
             ${syncState.last_heartbeat ? ` · Último sinal: ${esc(syncState.last_heartbeat.replace("T", " ").slice(0, 19))}` : ""}
-            ${syncState.last_error ? ` · <span style="color:var(--danger,#c0392b);">Erro: ${esc(syncState.last_error)}</span>` : ""}
+            ${syncState.last_error ? ` · <span style="color:var(--danger,#c0392b);">Erro: ${esc(syncState.last_error)}</span> <button id="btn-cid-dismiss-state-err" class="btn btn-sm btn-secondary" type="button" style="padding:1px 6px;font-size:0.75rem;">Descartar</button>` : ""}
           </p>
         </div>
         <span class="row-actions">
@@ -4962,7 +4962,7 @@ async function renderControlId() {
                   <td class="mono">${u.controlid_id != null ? esc(String(u.controlid_id)) : "—"}</td>
                   <td>
                     ${renderControlIdSyncBadge(u)}
-                    ${u.sync_error ? `<div class="muted" style="font-size:0.75rem;color:var(--danger,#c0392b);">${esc(u.sync_error)}</div>` : ""}
+                    ${u.sync_error ? `<div class="muted js-dismiss-cid-err" data-id="${u.id}" style="font-size:0.75rem;color:var(--danger,#c0392b);cursor:pointer;" title="Clique para descartar este erro">${esc(u.sync_error)} <span style="text-decoration:underline;">(descartar)</span></div>` : ""}
                   </td>
                   <td class="row-actions">
                     <button class="btn btn-sm btn-secondary js-edit-cid" data-id="${u.id}" type="button">Editar</button>
@@ -5036,6 +5036,28 @@ async function renderControlId() {
         showToast(err.message, true);
       }
     });
+  });
+
+  el.querySelectorAll(".js-dismiss-cid-err").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await apiFetch(`/api/admin/controlid/users/${btn.dataset.id}/dismiss-error`, { method: "POST" });
+        showToast("Erro descartado.");
+        await renderControlId();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
+  document.getElementById("btn-cid-dismiss-state-err")?.addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/admin/controlid/dismiss-error", { method: "POST" });
+      showToast("Erro do serviço local descartado.");
+      await renderControlId();
+    } catch (err) {
+      showToast(err.message, true);
+    }
   });
 
   el.querySelectorAll(".js-del-cid").forEach((btn) => {
