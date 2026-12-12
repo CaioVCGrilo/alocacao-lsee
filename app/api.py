@@ -2363,7 +2363,7 @@ class LSEEController:
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        resp.headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()"
         if secure:
             resp.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
 
