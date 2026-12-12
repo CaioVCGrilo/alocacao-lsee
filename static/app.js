@@ -5276,18 +5276,24 @@ function openControlIdUserModal(user) {
         video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false,
       });
+      let webcamMirrored = true;
       camWrap.classList.remove("hidden");
       camWrap.innerHTML = `
         <div style="display:flex;flex-direction:column;align-items:center;gap:8px;">
-          <video id="cid-webcam-video" autoplay playsinline muted style="max-width:100%;max-height:240px;border-radius:8px;border:1px solid var(--border);background:#000;"></video>
+          <video id="cid-webcam-video" autoplay playsinline muted style="max-width:100%;max-height:240px;border-radius:8px;border:1px solid var(--border);background:#000;transform:scaleX(-1);"></video>
           <div class="row-actions">
             <button id="btn-cid-capture" class="btn btn-sm btn-primary" type="button">Capturar Foto</button>
+            <button id="btn-cid-mirror-cam" class="btn btn-sm btn-secondary" type="button">⇄ Espelhar</button>
             <button id="btn-cid-close-cam" class="btn btn-sm btn-secondary" type="button">Fechar Câmera</button>
           </div>
         </div>
       `;
       const video = document.getElementById("cid-webcam-video");
       video.srcObject = webcamStream;
+      document.getElementById("btn-cid-mirror-cam").addEventListener("click", () => {
+        webcamMirrored = !webcamMirrored;
+        video.style.transform = webcamMirrored ? "scaleX(-1)" : "";
+      });
       document.getElementById("btn-cid-close-cam").addEventListener("click", stopWebcam);
       document.getElementById("btn-cid-capture").addEventListener("click", () => {
         if (!video.videoWidth || !video.videoHeight) return;
