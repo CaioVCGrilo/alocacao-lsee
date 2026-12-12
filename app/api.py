@@ -2153,7 +2153,7 @@ def _sync_person_to_controlid(
             conn.execute(
                 """
                 UPDATE controlid_users
-                SET nome = ?, ativo = 0, sync_action = 'DELETE', sync_status = 'PENDING',
+                SET nome = ?, ativo = 0, sync_action = 'UPSERT', sync_status = 'PENDING',
                     sync_error = '', updated_at = ?
                 WHERE id = ?
                 """,
@@ -3689,7 +3689,7 @@ class LSEEController:
                     photo_blob = _decode_controlid_photo(str(body.get("photo_base64")))
                     photo_updated_at = _now_iso()
                 now = _now_iso()
-                sync_action = "UPSERT" if ativo else "DELETE"
+                sync_action = "UPSERT"
                 cur = conn.execute(
                     """
                     INSERT INTO controlid_users(
@@ -3720,7 +3720,7 @@ class LSEEController:
                 ).fetchone()
                 if not row:
                     raise LookupError("Usuário Control iD não encontrado.")
-                sync_action = "UPSERT" if row["ativo"] else "DELETE"
+                sync_action = "UPSERT"
                 conn.execute(
                     """
                     UPDATE controlid_users
@@ -4082,7 +4082,7 @@ class LSEEController:
                     photo_blob = _decode_controlid_photo(str(body.get("photo_base64")))
                     photo_updated_at = now
 
-                sync_action = "UPSERT" if ativo else "DELETE"
+                sync_action = "UPSERT"
                 conn.execute(
                     """
                     UPDATE controlid_users
@@ -4158,7 +4158,18 @@ class LSEEController:
                 ).fetchone()
                 if not row:
                     raise LookupError("Usuário Control iD não encontrado.")
-                if row["controlid_id"] is None or (not row["ativo"] and row["sync_status"] == "SYNCED"):
+                if row["ativo"]:
+                    conn.execute(
+                        """
+                        UPDATE controlid_users
+                        SET ativo = 0, sync_action = 'UPSERT', sync_status = 'PENDING',
+                            sync_error = '', updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (_now_iso(), cid_pk),
+                    )
+                    _log_audit(conn, "DEACTIVATE_CONTROLID_USER", f"cid#{cid_pk}", f"Acesso bloqueado (sem grupo): {row['nome']}")
+                elif row["controlid_id"] is None:
                     conn.execute("DELETE FROM controlid_users WHERE id = ?", (cid_pk,))
                     _log_audit(conn, "DELETE_CONTROLID_USER", f"cid#{cid_pk}", f"Removido: {row['nome']}")
                 else:
@@ -4171,7 +4182,7 @@ class LSEEController:
                         """,
                         (_now_iso(), cid_pk),
                     )
-                    _log_audit(conn, "DEACTIVATE_CONTROLID_USER", f"cid#{cid_pk}", f"Desativação enfileirada: {row['nome']}")
+                    _log_audit(conn, "DELETE_CONTROLID_USER", f"cid#{cid_pk}", f"Exclusão definitiva enfileirada: {row['nome']}")
                 self._send_json({"ok": True})
                 return
             self._send_json({"error": "Rota DELETE administrativa não encontrada."}, status=HTTPStatus.NOT_FOUND)

@@ -140,6 +140,37 @@ class ControlIDClient:
             },
         )
 
+    def get_user_groups(self, controlid_id: int) -> List[Dict[str, Any]]:
+        res = self.post_json(
+            "/load_objects.fcgi",
+            {
+                "object": "user_groups",
+                "where": {"user_groups": {"user_id": int(controlid_id)}},
+            },
+        )
+        return list(res.get("user_groups") or [])
+
+    def remove_user_from_groups(self, controlid_id: int) -> None:
+        self.post_json(
+            "/destroy_objects.fcgi",
+            {
+                "object": "user_groups",
+                "where": {"user_groups": {"user_id": int(controlid_id)}},
+            },
+        )
+
+    def ensure_user_in_group(self, controlid_id: int, group_id: int = 1) -> None:
+        existing = self.get_user_groups(controlid_id)
+        if existing:
+            return
+        self.post_json(
+            "/create_objects.fcgi",
+            {
+                "object": "user_groups",
+                "values": [{"user_id": int(controlid_id), "group_id": int(group_id)}],
+            },
+        )
+
     def set_user_image(
         self,
         controlid_id: int,
@@ -265,6 +296,7 @@ def _push_pending_to_device(
     conn: Any,
     client: ControlIDClient,
     ignore_until: Dict[int, float],
+    default_group_id: int = 1,
 ) -> None:
     pending = conn.execute(
         """
@@ -283,7 +315,7 @@ def _push_pending_to_device(
         nome = row["nome"]
         reg = row["registration"] or ""
         try:
-            if action == "DELETE" or not row["ativo"]:
+            if action == "DELETE":
                 if cid is not None:
                     ignore_until[int(cid)] = time.monotonic() + 15.0
                     try:
@@ -291,16 +323,9 @@ def _push_pending_to_device(
                     except RuntimeError as exc:
                         if "not found" not in str(exc).lower():
                             raise
-                conn.execute(
-                    """
-                    UPDATE controlid_users
-                    SET controlid_id = NULL, sync_status = 'SYNCED', sync_error = '', last_synced_at = ?
-                    WHERE id = ?
-                    """,
-                    (_now_iso(), uid),
-                )
+                conn.execute("DELETE FROM controlid_users WHERE id = ?", (uid,))
                 conn.commit()
-                log.info("Removido do Control iD: %s (cid=%s)", nome, cid)
+                log.info("Excluído definitivamente do Control iD e do MySQL: %s (cid=%s)", nome, cid)
             else:
                 is_existing = cid is not None
                 if cid is None:
@@ -329,6 +354,11 @@ def _push_pending_to_device(
                 if row["photo_blob"]:
                     client.set_user_image(int(cid), bytes(row["photo_blob"]), match=0 if is_existing else 1)
 
+                if row["ativo"]:
+                    client.ensure_user_in_group(int(cid), default_group_id)
+                else:
+                    client.remove_user_from_groups(int(cid))
+
                 conn.execute(
                     """
                     UPDATE controlid_users
@@ -338,7 +368,8 @@ def _push_pending_to_device(
                     (int(cid), _now_iso(), uid),
                 )
                 conn.commit()
-                log.info("Sincronizado para Control iD: %s (cid=%s)", nome, cid)
+                status_lbl = "liberado" if row["ativo"] else "bloqueado (sem grupo)"
+                log.info("Sincronizado para Control iD [%s]: %s (cid=%s)", status_lbl, nome, cid)
         except Exception as exc:
             conn.rollback()
             conn.execute(
@@ -708,6 +739,10 @@ def run_sync_loop(
     device_password = os.environ.get("CONTROLID_PASSWORD", "admin")
     poll_interval = max(1.0, float(os.environ.get("CONTROLID_POLL_INTERVAL", "3")))
     device_poll_interval = max(2.0, float(os.environ.get("CONTROLID_DEVICE_POLL_INTERVAL", "5")))
+    try:
+        default_group_id = int(os.environ.get("CONTROLID_DEFAULT_GROUP_ID", "1"))
+    except ValueError:
+        default_group_id = 1
     device_host = urllib.parse.urlparse(device_url).hostname or device_url
 
     client = ControlIDClient(device_url, device_login, device_password)
@@ -738,7 +773,7 @@ def run_sync_loop(
                 sync_missing_device_users_on_startup(conn, client)
                 startup_checked = True
 
-            _push_pending_to_device(conn, client, ignore_until)
+            _push_pending_to_device(conn, client, ignore_until, default_group_id=default_group_id)
 
             now_mono = time.monotonic()
             if now_mono - last_device_poll >= device_poll_interval:
